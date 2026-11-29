@@ -62,6 +62,7 @@ import eu.chargetime.ocpp.feature.profile.ServerCoreProfile;
 import eu.chargetime.ocpp.feature.profile.ServerLocalAuthListProfile;
 import eu.chargetime.ocpp.feature.profile.ServerRemoteTriggerProfile;
 import eu.chargetime.ocpp.feature.profile.ServerSmartChargingProfile;
+import eu.chargetime.ocpp.feature.profile.securityext.ServerSecurityExtProfile;
 import eu.chargetime.ocpp.model.Confirmation;
 import eu.chargetime.ocpp.model.Request;
 import eu.chargetime.ocpp.model.SessionInformation;
@@ -123,6 +124,8 @@ public class ChargeTimeTransport implements OcppTransport {
         featureRepository.addFeatureProfile(ProtocolVersion.OCPP1_6, new ServerSmartChargingProfile());
         featureRepository.addFeatureProfile(ProtocolVersion.OCPP1_6, new ServerRemoteTriggerProfile());
         featureRepository.addFeatureProfile(ProtocolVersion.OCPP1_6, new ServerLocalAuthListProfile());
+        featureRepository.addFeatureProfile(ProtocolVersion.OCPP1_6,
+                new ServerSecurityExtProfile(new InboundSecurityExtHandler()));
         featureRepository.getFeatureRepository(ProtocolVersion.OCPP1_6)
                 .addFeature(new TolerantBootNotificationFeature(coreHandler));
 

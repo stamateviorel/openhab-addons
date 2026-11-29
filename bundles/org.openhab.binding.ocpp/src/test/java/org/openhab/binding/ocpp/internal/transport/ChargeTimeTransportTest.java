@@ -205,6 +205,49 @@ class ChargeTimeTransportTest {
     }
 
     @Test
+    void aQueuedOcpp16SecurityEventIsConfirmed() throws Exception {
+        CountDownLatch opened = new CountDownLatch(1);
+        CountDownLatch answered = new CountDownLatch(1);
+        AtomicReference<@Nullable String> answer = new AtomicReference<>();
+        ChargeTimeTransport transport = new ChargeTimeTransport(listener(opened::countDown), 0, 30, "", "", "");
+        int port = findFreePort();
+        transport.start("127.0.0.1", port);
+        WebSocketClient client = new WebSocketClient(new URI("ws://127.0.0.1:" + port + "/evon"),
+                new Draft_6455(List.of(), List.<IProtocol> of(new Protocol("ocpp1.6")))) {
+            @Override
+            public void onOpen(@Nullable ServerHandshake handshake) {
+            }
+
+            @Override
+            public void onMessage(@Nullable String message) {
+                answer.set(message);
+                answered.countDown();
+            }
+
+            @Override
+            public void onClose(int code, @Nullable String reason, boolean remote) {
+            }
+
+            @Override
+            public void onError(@Nullable Exception ex) {
+            }
+        };
+        try {
+            client.connectBlocking(5, TimeUnit.SECONDS);
+            assertTrue(opened.await(5, TimeUnit.SECONDS));
+            client.send("[2,\"offline-261027160012-1\",\"SecurityEventNotification\","
+                    + "{\"type\":\"StartupOfTheDevice\",\"timestamp\":\"2026-10-27T16:00:12Z\"}]");
+            assertTrue(answered.await(5, TimeUnit.SECONDS), "the charger must get an answer");
+            String reply = answer.get();
+            assertTrue(reply != null && reply.replace(" ", "").startsWith("[3,\"offline-261027160012-1\""),
+                    "expected a CALLRESULT, got " + reply);
+        } finally {
+            client.close();
+            transport.stop();
+        }
+    }
+
+    @Test
     void aConfiguredPasswordOutsideTheLibrarysWindowIsStillUsable() throws Exception {
         // 25 chars exceeds the library's 1.6 maximum of 20; the binding, not the library, judges the
         // password.
