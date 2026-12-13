@@ -382,9 +382,11 @@ public class OcppConnectorHandler extends BaseThingHandler {
         if (command instanceof RefreshType) {
             // Answered from what the channel last reported: core refreshes every linked channel at once, so
             // asking the charger would cost one TriggerMessage per channel.
-            State last = published.get(channelUID.getId());
-            if (last != null) {
-                updateState(channelUID.getId(), last);
+            synchronized (published) {
+                State last = published.get(channelUID.getId());
+                if (last != null) {
+                    updateState(channelUID.getId(), last);
+                }
             }
             return;
         }
@@ -1338,8 +1340,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     private void publish(String channelId, State state) {
-        published.put(channelId, state);
-        updateState(channelId, state);
+        synchronized (published) {
+            published.put(channelId, state);
+            updateState(channelId, state);
+        }
     }
 
     private void ensureDynamicChannels(Set<String> reportedChannelIds) {
