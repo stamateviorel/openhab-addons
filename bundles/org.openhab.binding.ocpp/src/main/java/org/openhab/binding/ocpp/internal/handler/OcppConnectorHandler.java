@@ -225,6 +225,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
         lastAccepted = null;
         if (chargePointMax) {
             logger.info("Connector {} sends its charge cap as a ChargePointMaxProfile on connector 0", connectorId);
+            // A stop left in the connector's default by the other mode is not overwritten by this one.
+            rememberedStopUnchecked = true;
         }
         disableSmartCharging = config.disableSmartCharging;
         profileMinIntervalMs = config.profileMinIntervalMs;
@@ -608,7 +610,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         rememberedStopUnchecked = false;
-        if (paused || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts)) {
+        if (!chargePointMax && (paused || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts))) {
             // This run has an intent of its own, and sending it already overwrote whatever was there.
             return;
         }
@@ -622,12 +624,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
                         logger.info("Connector {} released a 0 A charging profile left by an earlier run; "
                                 + "it would have suspended every charge", connectorId);
                         rememberPersistedStop(false);
-                        storedDefault = null;
-                        // Items restored from persistence may still say paused; a rule that only writes on
-                        // change would then never send the pause it still wants.
-                        publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-                        publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-                        publish(CHANNEL_PAUSE, OnOffType.OFF);
+                        if (!chargePointMax) {
+                            storedDefault = null;
+                            // Items restored from persistence may still say paused; a rule that only writes on
+                            // change would then never send the pause it still wants.
+                            publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+                            publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+                            publish(CHANNEL_PAUSE, OnOffType.OFF);
+                        }
                     } else if (ex != null) {
                         // Worth another attempt on the next reconnect: until it lands the stop still binds.
                         rememberedStopUnchecked = true;
@@ -801,7 +805,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 if (claimPublication(claim)) {
                     profileLanded();
                     publishAcceptedLimit(claim);
-                    rememberPersistedStop(claim.wireValue() == 0);
+                    if (!chargePointMax) {
+                        rememberPersistedStop(claim.wireValue() == 0);
+                    }
                 }
                 return;
             }
@@ -860,7 +866,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                             publishAcceptedLimit(claim);
                             if (persists) {
                                 storedDefault = StoredDefault.of(claim);
-                                rememberPersistedStop(claim.wireValue() == 0);
+                                if (!chargePointMax) {
+                                    rememberPersistedStop(claim.wireValue() == 0);
+                                }
                             }
                         } else {
                             logger.debug("Stale SetChargingProfile confirmation on connector {} ignored", connectorId);
@@ -1063,7 +1071,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                             publish(CHANNEL_PAUSE, OnOffType.OFF);
                             storedDefault = null;
                             lastAccepted = null;
-                            rememberPersistedStop(false);
+                            if (!chargePointMax) {
+                                rememberPersistedStop(false);
+                            }
                         } else {
                             logger.debug("Stale ClearChargingProfile confirmation on connector {} ignored",
                                     connectorId);

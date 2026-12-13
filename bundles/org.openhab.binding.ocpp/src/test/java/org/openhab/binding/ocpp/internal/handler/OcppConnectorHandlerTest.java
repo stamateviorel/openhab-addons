@@ -819,6 +819,58 @@ class OcppConnectorHandlerTest {
                 .stateUpdated(eq(new ChannelUID(THING_UID, CHANNEL_CHARGE_LIMIT)), eq(UnDefType.UNDEF));
     }
 
+    @Test
+    void aChargePointMaxCapKeepsTheNoteOfAStopStillOnTheConnector() {
+        rememberStop();
+        when(thing.getConfiguration())
+                .thenReturn(new Configuration(Map.of("profilePurpose", PURPOSE_CHARGE_POINT_MAX)));
+        OcppChargePointHandler chargePoint = chargerApplying(10.0);
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        when(chargePoint.send(argThat(r -> r instanceof ClearChargingProfileRequest clear
+                && clear.getChargingProfilePurpose() == ChargingProfilePurposeType.TxDefaultProfile)))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("offline")));
+        handler.initialize();
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        command(CHANNEL_CLEAR_LIMIT, OnOffType.ON);
+
+        verify(chargePoint).send(argThat(r -> r instanceof GetCompositeScheduleRequest));
+        verify(thing, never()).setProperty(eq(PROPERTY_PERSISTED_STOP), any());
+    }
+
+    /** A cap on connector 0 does not overwrite a 0 A default an earlier run left on the connector itself. */
+    @Test
+    void aStopLeftByAnEarlierRunIsReleasedInChargePointMaxModeEvenWithAStartLimit() {
+        rememberStop();
+        when(thing.getConfiguration())
+                .thenReturn(new Configuration(Map.of("profilePurpose", PURPOSE_CHARGE_POINT_MAX, "startLimit", 8)));
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+
+        handler.initialize();
+
+        verify(chargePoint)
+                .send(argThat(r -> r instanceof ClearChargingProfileRequest clear && clear.getConnectorId() == 1
+                        && clear.getChargingProfilePurpose() == ChargingProfilePurposeType.TxDefaultProfile));
+        verify(chargePoint).send(argThat(
+                r -> r instanceof SetChargingProfileRequest set && set.getConnectorId() == 0 && sentLimit(set) == 8.0));
+    }
+
+    @Test
+    void switchingToChargePointMaxReleasesAStopTheEarlierModeLeft() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        rememberStop();
+        when(thing.getConfiguration())
+                .thenReturn(new Configuration(Map.of("profilePurpose", PURPOSE_CHARGE_POINT_MAX)));
+
+        handler.thingUpdated(thing);
+
+        verify(chargePoint).send(argThat(OcppConnectorHandlerTest::isClear));
+    }
+
     private OcppChargePointHandler attachChargePointMax() {
         when(thing.getConfiguration()).thenReturn(new org.openhab.core.config.core.Configuration(
                 java.util.Map.of("profilePurpose", "ChargePointMaxProfile")));
