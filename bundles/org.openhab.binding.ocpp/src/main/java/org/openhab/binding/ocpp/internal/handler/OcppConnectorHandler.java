@@ -189,6 +189,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     // Dedicated lock: the base class synchronizes on the handler monitor.
     private final Object lock = new Object();
     private final Map<String, State> published = new ConcurrentHashMap<>();
+    private volatile long lifecycle;
     private static final OcppCommands FALLBACK_COMMANDS = new Ocpp16Commands();
 
     private double pendingLimitAmps;
@@ -365,7 +366,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
             parent.unregisterConnector(connectorId, this);
         }
         chargePoint = null;
-        published.clear();
+        synchronized (published) {
+            lifecycle++;
+            published.clear();
+        }
     }
 
     private @Nullable OcppChargePointHandler chargePointHandler() {
@@ -1241,7 +1245,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
             logger.debug("Cannot send {} — connector {} has no charge point", name, connectorId);
             return CompletableFuture.failedFuture(new IllegalStateException("no charge point"));
         }
-        return cp.send(request).whenComplete((confirmation, ex) -> {
+        long started = lifecycle;
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = new CompletableFuture<>();
+        cp.send(request).whenComplete((confirmation, ex) -> {
+            if (started != lifecycle) {
+                logger.debug("{} on connector {} answered after the connector was disposed, ignored", name,
+                        connectorId);
+                return;
+            }
             if (ex != null) {
                 Throwable unwrapped = ex.getCause();
                 Throwable cause = ex instanceof CompletionException && unwrapped != null ? unwrapped : ex;
@@ -1253,7 +1264,13 @@ public class OcppConnectorHandler extends BaseThingHandler {
             } else {
                 logger.debug("{} on connector {} -> {}", name, connectorId, confirmation);
             }
+            if (ex != null) {
+                answer.completeExceptionally(ex);
+            } else {
+                answer.complete(confirmation);
+            }
         });
+        return answer;
     }
 
     private @Nullable Double toAmps(Command command) {
