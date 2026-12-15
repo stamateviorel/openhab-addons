@@ -207,8 +207,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private final AtomicInteger remoteStartRun = new AtomicInteger();
     private @Nullable CompletableFuture<eu.chargetime.ocpp.model.Confirmation> pendingPoll;
 
-    private record ProfileClaim(long generation, ChargingRateUnitType wireUnit, double wireValue, double limitAmps,
-            double limitWatts, boolean powerSourced, @Nullable Integer numberPhases, boolean paused) {
+    private record ProfileClaim(long lifecycle, long generation, ChargingRateUnitType wireUnit, double wireValue,
+            double limitAmps, double limitWatts, boolean powerSourced, @Nullable Integer numberPhases, boolean paused) {
     }
 
     public OcppConnectorHandler(Thing thing) {
@@ -369,6 +369,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         synchronized (published) {
             lifecycle++;
             published.clear();
+            pendingPoll = null;
         }
     }
 
@@ -456,7 +457,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             case CHANNEL_ID_TAG:
                 if (command instanceof StringType tag && !tag.toString().isBlank()) {
                     pendingStartTag = tag.toString().trim();
-                    publishStartTag();
+                    publishStartTag(lifecycle);
                 }
                 break;
             case CHANNEL_CHARGING:
@@ -519,7 +520,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    private void observeSmartChargingUnsupported(String answer) {
+    private void observeSmartChargingUnsupported(long started, String answer) {
         synchronized (lock) {
             if (smartChargingObservedUnsupported) {
                 return;
@@ -539,10 +540,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 + " to a charging profile, and is sent no more until it reboots or its Thing configuration is edited");
         // REFRESH answers from what was last reported, so leaving the accepted values there would have the
         // channels claim a limit the binding no longer maintains.
-        publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-        publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-        publish(CHANNEL_NUMBER_PHASES, UnDefType.UNDEF);
-        publish(CHANNEL_PAUSE, UnDefType.UNDEF);
+        publish(started, CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+        publish(started, CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+        publish(started, CHANNEL_NUMBER_PHASES, UnDefType.UNDEF);
+        publish(started, CHANNEL_PAUSE, UnDefType.UNDEF);
     }
 
     private void warnSmartChargingOff(String reason) {
@@ -624,6 +625,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         OcppCommands commands = commands();
+        long started = lifecycle;
         dispatch(commands.clearDefaultChargingProfile(connectorId), "ClearChargingProfile[remembered-stop]")
                 .whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
@@ -634,9 +636,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                             storedDefault = null;
                             // Items restored from persistence may still say paused; a rule that only writes on
                             // change would then never send the pause it still wants.
-                            publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-                            publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-                            publish(CHANNEL_PAUSE, OnOffType.OFF);
+                            publish(started, CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+                            publish(started, CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+                            publish(started, CHANNEL_PAUSE, OnOffType.OFF);
                         }
                     } else if (ex != null) {
                         // Worth another attempt on the next reconnect: until it lands the stop still binds.
@@ -736,8 +738,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
             wireValue = amps;
         }
         lastWireUnit = !paused && Double.isNaN(wireValue) ? null : wireUnit;
-        return new ProfileClaim(profileGeneration, wireUnit, wireValue, currentLimitAmps, watts, powerSourced,
-                numberPhases, paused);
+        return new ProfileClaim(lifecycle, profileGeneration, wireUnit, wireValue, currentLimitAmps, watts,
+                powerSourced, numberPhases, paused);
     }
 
     private boolean claimPublication(ProfileClaim claim) {
@@ -925,7 +927,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     private void onRefusedAsUnsupported(ProfileClaim claim, boolean plain, String answer) {
         if (plain) {
-            observeSmartChargingUnsupported(answer);
+            observeSmartChargingUnsupported(claim.lifecycle(), answer);
         } else if (claim.numberPhases() instanceof Integer phaseCount && phaseCount != 3) {
             // Asked once more without the phase count, so a sticky number-phases setting cannot hide a charger
             // that refuses every profile.
@@ -940,10 +942,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     private ProfileClaim withoutPhaseCount(ProfileClaim claim) {
-        ProfileClaim plain = new ProfileClaim(claim.generation(), claim.wireUnit(), claim.wireValue(),
-                claim.limitAmps(), claim.limitWatts(), claim.powerSourced(), null, claim.paused());
+        ProfileClaim plain = new ProfileClaim(claim.lifecycle(), claim.generation(), claim.wireUnit(),
+                claim.wireValue(), claim.limitAmps(), claim.limitWatts(), claim.powerSourced(), null, claim.paused());
         phaseCountRefused = true;
-        publish(CHANNEL_NUMBER_PHASES, UnDefType.UNDEF);
+        publish(claim.lifecycle(), CHANNEL_NUMBER_PHASES, UnDefType.UNDEF);
         return plain;
     }
 
@@ -992,18 +994,18 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     private void publishAcceptedLimit(ProfileClaim claim) {
         if (claim.powerSourced()) {
-            publish(CHANNEL_POWER_LIMIT, new QuantityType<>(claim.limitWatts(), Units.WATT));
+            publish(claim.lifecycle(), CHANNEL_POWER_LIMIT, new QuantityType<>(claim.limitWatts(), Units.WATT));
         } else {
-            publish(CHANNEL_CHARGE_LIMIT, Double.isNaN(claim.limitAmps()) ? UnDefType.UNDEF
+            publish(claim.lifecycle(), CHANNEL_CHARGE_LIMIT, Double.isNaN(claim.limitAmps()) ? UnDefType.UNDEF
                     : new QuantityType<>(claim.limitAmps(), Units.AMPERE));
         }
         Integer phaseCount = claim.numberPhases();
         if (phaseCount != null) {
-            publish(CHANNEL_NUMBER_PHASES, new DecimalType(phaseCount));
+            publish(claim.lifecycle(), CHANNEL_NUMBER_PHASES, new DecimalType(phaseCount));
         } else if (numberPhasesRequested == 0) {
-            publish(CHANNEL_NUMBER_PHASES, new DecimalType(0));
+            publish(claim.lifecycle(), CHANNEL_NUMBER_PHASES, new DecimalType(0));
         }
-        publish(CHANNEL_PAUSE, OnOffType.from(claim.paused()));
+        publish(claim.lifecycle(), CHANNEL_PAUSE, OnOffType.from(claim.paused()));
         lastAccepted = claim;
     }
 
@@ -1033,9 +1035,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
         if (last != null) {
             publishAcceptedLimit(last);
         } else {
-            publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-            publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-            publish(CHANNEL_PAUSE, OnOffType.OFF);
+            publish(claim.lifecycle(), CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+            publish(claim.lifecycle(), CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+            publish(claim.lifecycle(), CHANNEL_PAUSE, OnOffType.OFF);
         }
     }
 
@@ -1060,9 +1062,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
         paused = false;
         currentLimitAmps = Double.NaN;
         powerLimitWatts = Double.NaN;
-        publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-        publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-        publish(CHANNEL_PAUSE, OnOffType.OFF);
+        publish(claim.lifecycle(), CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+        publish(claim.lifecycle(), CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+        publish(claim.lifecycle(), CHANNEL_PAUSE, OnOffType.OFF);
     }
 
     private void clearProfile(ProfileClaim claim) {
@@ -1072,9 +1074,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     if (ex == null && commands.isAccepted(confirmation)) {
                         if (claimPublication(claim)) {
                             profileLanded();
-                            publish(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-                            publish(CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-                            publish(CHANNEL_PAUSE, OnOffType.OFF);
+                            publish(claim.lifecycle(), CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+                            publish(claim.lifecycle(), CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+                            publish(claim.lifecycle(), CHANNEL_PAUSE, OnOffType.OFF);
                             storedDefault = null;
                             lastAccepted = null;
                             if (!chargePointMax) {
@@ -1113,18 +1115,19 @@ public class OcppConnectorHandler extends BaseThingHandler {
         return remoteStartRun.incrementAndGet();
     }
 
-    private void publishStartTag() {
+    private void publishStartTag(long started) {
         String pending = pendingStartTag;
-        publish(CHANNEL_ID_TAG, new StringType(pending != null ? pending : remoteStartTag));
+        publish(started, CHANNEL_ID_TAG, new StringType(pending != null ? pending : remoteStartTag));
     }
 
     private void attemptRemoteStart(int run, int remaining, String tag) {
         OcppChargePointHandler parent = chargePointHandler();
         TokenType type = parent == null ? TokenType.UNKNOWN : parent.tokenTypeOf(tag);
+        long started = lifecycle;
         dispatch(commands().remoteStart(connectorId, tag, type), "RemoteStart").whenComplete((confirmation, ex) -> {
             if (ex == null && commands().isAccepted(confirmation) && tag.equals(pendingStartTag)) {
                 pendingStartTag = null;
-                publishStartTag();
+                publishStartTag(started);
             }
             if (ex == null || remaining <= 0 || run != remoteStartRun.get() || transactionId != null
                     || !isReadyToSend()) {
@@ -1156,10 +1159,11 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         OcppCommands commands = commands();
+        long started = lifecycle;
         dispatch(commands.changeAvailability(connectorId, operative), "ChangeAvailability")
                 .whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
-                        publish(CHANNEL_AVAILABILITY, OnOffType.from(operative));
+                        publish(started, CHANNEL_AVAILABILITY, OnOffType.from(operative));
                     }
                 });
     }
@@ -1185,9 +1189,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
             logger.debug("Connector {} cannot write {} on this protocol version", connectorId, hardwareMaxCurrentKey);
             return;
         }
+        long started = lifecycle;
         dispatch(request, "ChangeConfiguration[hardwareMax]").whenComplete((confirmation, ex) -> {
             if (ex == null && commands().isAccepted(confirmation)) {
-                publish(CHANNEL_HARDWARE_MAX_CURRENT, new QuantityType<>(rounded, Units.AMPERE));
+                publish(started, CHANNEL_HARDWARE_MAX_CURRENT, new QuantityType<>(rounded, Units.AMPERE));
             }
         });
     }
@@ -1202,8 +1207,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     connectorId);
             return;
         }
-        pendingPoll = dispatch(commands().triggerMeterValues(connectorId), "TriggerMessage[MeterValues]")
-                .toCompletableFuture();
+        long started = lifecycle;
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> poll = dispatch(
+                commands().triggerMeterValues(connectorId), "TriggerMessage[MeterValues]").toCompletableFuture();
+        synchronized (published) {
+            if (started == lifecycle) {
+                pendingPoll = poll;
+            }
+        }
     }
 
     public void requestStatus() {
@@ -1245,14 +1256,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             logger.debug("Cannot send {} — connector {} has no charge point", name, connectorId);
             return CompletableFuture.failedFuture(new IllegalStateException("no charge point"));
         }
-        long started = lifecycle;
-        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = new CompletableFuture<>();
-        cp.send(request).whenComplete((confirmation, ex) -> {
-            if (started != lifecycle) {
-                logger.debug("{} on connector {} answered after the connector was disposed, ignored", name,
-                        connectorId);
-                return;
-            }
+        return cp.send(request).whenComplete((confirmation, ex) -> {
             if (ex != null) {
                 Throwable unwrapped = ex.getCause();
                 Throwable cause = ex instanceof CompletionException && unwrapped != null ? unwrapped : ex;
@@ -1264,13 +1268,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             } else {
                 logger.debug("{} on connector {} -> {}", name, connectorId, confirmation);
             }
-            if (ex != null) {
-                answer.completeExceptionally(ex);
-            } else {
-                answer.complete(confirmation);
-            }
         });
-        return answer;
     }
 
     private @Nullable Double toAmps(Command command) {
@@ -1357,9 +1355,15 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     private void publish(String channelId, State state) {
+        publish(lifecycle, channelId, state);
+    }
+
+    private void publish(long started, String channelId, State state) {
         synchronized (published) {
-            published.put(channelId, state);
-            updateState(channelId, state);
+            if (started == lifecycle) {
+                published.put(channelId, state);
+                updateState(channelId, state);
+            }
         }
     }
 
