@@ -217,6 +217,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     @Override
     public void initialize() {
+        synchronized (published) {
+            lifecycle++;
+            published.clear();
+        }
         OcppConnectorConfiguration config = getConfigAs(OcppConnectorConfiguration.class);
         connectorId = config.connectorId;
         forceTxDefaultProfile = config.forceTxDefaultProfile;
@@ -257,7 +261,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         forgotten = null;
         limitHeldByTxProfile = false;
         if (hadTransaction) {
-            publish(CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
+            publish(lifecycle, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
         }
         OcppChargePointHandler parent = chargePointHandler();
         if (parent == null) {
@@ -300,9 +304,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
             Integer start = parent.recoverMeterStart(open);
             if (start != null) {
                 meterStart = start;
-                publish(CHANNEL_METER_START, new QuantityType<>(start, Units.WATT_HOUR));
+                publish(lifecycle, CHANNEL_METER_START, new QuantityType<>(start, Units.WATT_HOUR));
             }
-            publish(CHANNEL_TRANSACTION_ID, new DecimalType(open));
+            publish(lifecycle, CHANNEL_TRANSACTION_ID, new DecimalType(open));
             logger.debug("Recovered open transaction {} on connector {} after restart", open, connectorId);
         }
     }
@@ -395,6 +399,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             }
             return;
         }
+        long started = lifecycle;
         switch (channelUID.getId()) {
             case CHANNEL_CHARGE_LIMIT:
                 Double limit = toAmps(command);
@@ -423,7 +428,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     if (!paused) {
                         applyLimit();
                     }
-                    publish(CHANNEL_CLEAR_LIMIT, OnOffType.OFF);
+                    publish(started, CHANNEL_CLEAR_LIMIT, OnOffType.OFF);
                 }
                 break;
             case CHANNEL_NUMBER_PHASES:
@@ -439,7 +444,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                         logger.debug("Connector {}: number-phases {} goes out with the next charge-limit or "
                                 + "power-limit", connectorId, phaseCount);
                         if (phaseCount == 0) {
-                            publish(CHANNEL_NUMBER_PHASES, new DecimalType(0));
+                            publish(started, CHANNEL_NUMBER_PHASES, new DecimalType(0));
                         }
                     } else {
                         applyLimit();
@@ -457,7 +462,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             case CHANNEL_ID_TAG:
                 if (command instanceof StringType tag && !tag.toString().isBlank()) {
                     pendingStartTag = tag.toString().trim();
-                    publishStartTag(lifecycle);
+                    publishStartTag(started);
                 }
                 break;
             case CHANNEL_CHARGING:
@@ -477,7 +482,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             case CHANNEL_UNLOCK:
                 if (command == OnOffType.ON) {
                     dispatchIfReady(commands().unlock(connectorId), "UnlockConnector");
-                    publish(CHANNEL_UNLOCK, OnOffType.OFF);
+                    publish(started, CHANNEL_UNLOCK, OnOffType.OFF);
                 }
                 break;
             case CHANNEL_HARDWARE_MAX_CURRENT:
@@ -1306,6 +1311,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     public void onStatusNotification(StatusInfo info) {
+        long started = lifecycle;
         ConnectorStatus status = info.status();
         // A bare 2.0.1 Occupied says only that a vehicle is present; the open transaction's events say more.
         if (info.bare() && status == ConnectorStatus.PREPARING && transactionId != null) {
@@ -1313,18 +1319,18 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         if (status != null) {
-            publish(CHANNEL_STATUS, new StringType(status.label()));
-            publish(CHANNEL_CABLE_CONNECTED, OnOffType.from(CABLE_PRESENT.contains(status)));
+            publish(started, CHANNEL_STATUS, new StringType(status.label()));
+            publish(started, CHANNEL_CABLE_CONNECTED, OnOffType.from(CABLE_PRESENT.contains(status)));
             if (status == ConnectorStatus.UNAVAILABLE) {
-                publish(CHANNEL_AVAILABILITY, OnOffType.OFF);
+                publish(started, CHANNEL_AVAILABILITY, OnOffType.OFF);
             } else if (status != ConnectorStatus.FAULTED) {
-                publish(CHANNEL_AVAILABILITY, OnOffType.ON);
+                publish(started, CHANNEL_AVAILABILITY, OnOffType.ON);
             }
             if (status != ConnectorStatus.FAULTED) {
-                publish(CHANNEL_CHARGING, OnOffType.from(CHARGING_ACTIVE.contains(status)));
+                publish(started, CHANNEL_CHARGING, OnOffType.from(CHARGING_ACTIVE.contains(status)));
             }
             if (status == ConnectorStatus.AVAILABLE) {
-                forgetOpenTransaction();
+                forgetOpenTransaction(started);
             }
             armStuckWatchdog(status);
         }
@@ -1332,13 +1338,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     public void onMeterValues(MeterSample sample) {
+        long started = lifecycle;
         Map<String, State> states = meterValues.toStates(sample);
         ensureDynamicChannels(states.keySet());
-        states.forEach(this::publish);
+        states.forEach((channelId, state) -> publish(started, channelId, state));
         Integer reported = sample.transactionId();
         // A charger replays its offline buffer after reconnecting, so a sample may belong to an earlier session.
         if (reported == null || reported.equals(transactionId)) {
-            publishSessionEnergy(states.get(CHANNEL_ENERGY_ACTIVE_IMPORT));
+            publishSessionEnergy(started, states.get(CHANNEL_ENERGY_ACTIVE_IMPORT));
         }
         List<MeterSample.Block> blocks = sample.blocks();
         ZonedDateTime timestamp = null;
@@ -1346,16 +1353,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
             timestamp = blocks.get(i).timestamp();
         }
         if (timestamp != null) {
-            publish(CHANNEL_TIMESTAMP, new DateTimeType(timestamp));
+            publish(started, CHANNEL_TIMESTAMP, new DateTimeType(timestamp));
         }
         if (getThing().getStatus() != ThingStatus.ONLINE) {
             updateStatus(ThingStatus.ONLINE);
         }
         logger.trace("Connector {} applied {} metering states", connectorId, states.size());
-    }
-
-    private void publish(String channelId, State state) {
-        publish(lifecycle, channelId, state);
     }
 
     private void publish(long started, String channelId, State state) {
@@ -1396,29 +1399,32 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     public void onTransactionStarted(TransactionEvent event) {
+        long started = lifecycle;
         abandonRemoteStart();
         pendingStartTag = null;
         int transactionId = event.transactionId();
         this.transactionId = transactionId;
         this.remoteTransactionId = event.remoteId();
-        publish(CHANNEL_TRANSACTION_ID, new DecimalType(transactionId));
+        publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(transactionId));
         String idTag = event.idToken();
         if (idTag != null) {
-            publish(CHANNEL_ID_TAG, new StringType(idTag));
+            publish(started, CHANNEL_ID_TAG, new StringType(idTag));
         }
         Integer meterStart = event.meterWh();
         this.meterStart = meterStart;
         if (meterStart != null) {
-            publish(CHANNEL_METER_START, new QuantityType<>(meterStart, Units.WATT_HOUR));
+            publish(started, CHANNEL_METER_START, new QuantityType<>(meterStart, Units.WATT_HOUR));
         }
-        publish(CHANNEL_SESSION_ENERGY, meterStart != null ? new QuantityType<>(0, Units.WATT_HOUR) : UnDefType.UNDEF);
+        publish(started, CHANNEL_SESSION_ENERGY,
+                meterStart != null ? new QuantityType<>(0, Units.WATT_HOUR) : UnDefType.UNDEF);
         ZonedDateTime timestamp = event.timestamp();
         if (timestamp != null) {
-            publish(CHANNEL_TIMESTAMP_START, new DateTimeType(timestamp));
+            publish(started, CHANNEL_TIMESTAMP_START, new DateTimeType(timestamp));
         }
     }
 
     public void onTransactionUpdated(TransactionEvent event) {
+        long started = lifecycle;
         String remoteId = event.remoteId();
         ForgottenTransaction late = forgotten;
         if (late != null && late.transactionId() == event.transactionId()) {
@@ -1429,74 +1435,76 @@ public class OcppConnectorHandler extends BaseThingHandler {
             Integer known = transactionId;
             if (known == null || known != event.transactionId()) {
                 transactionId = event.transactionId();
-                publish(CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
+                publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
             }
             remoteTransactionId = remoteId;
         }
         String idTag = event.idToken();
         if (idTag != null) {
-            publish(CHANNEL_ID_TAG, new StringType(idTag));
+            publish(started, CHANNEL_ID_TAG, new StringType(idTag));
         }
     }
 
-    private void publishSessionEnergy(@Nullable State register) {
+    private void publishSessionEnergy(long started, @Nullable State register) {
         Integer start = meterStart;
         if (start == null || !(register instanceof QuantityType<?> reading)) {
             return;
         }
         QuantityType<?> wh = reading.toUnit(Units.WATT_HOUR);
         if (wh != null && wh.intValue() >= start) {
-            publish(CHANNEL_SESSION_ENERGY, new QuantityType<>(wh.intValue() - start, Units.WATT_HOUR));
+            publish(started, CHANNEL_SESSION_ENERGY, new QuantityType<>(wh.intValue() - start, Units.WATT_HOUR));
         }
     }
 
     public void onTransactionEnded(TransactionEvent event) {
+        long started = lifecycle;
         ForgottenTransaction late = forgotten;
         if (late != null && late.transactionId() == event.transactionId()) {
             forgotten = null;
-            publishStopReading(event, late.meterStart(), transactionId == null);
-            publishStopTimestamp(event);
+            publishStopReading(started, event, late.meterStart(), transactionId == null);
+            publishStopTimestamp(started, event);
             return;
         }
-        publishStopReading(event, meterStart, true);
+        publishStopReading(started, event, meterStart, true);
         // Energy totals must land before transaction-id clears, or a rule triggered by the end reads the mid-
         // session value.
         transactionId = null;
         remoteTransactionId = null;
         meterStart = null;
-        publish(CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
-        publishStopTimestamp(event);
+        publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
+        publishStopTimestamp(started, event);
         carryLimitPastTransaction();
     }
 
-    private void publishStopReading(TransactionEvent event, @Nullable Integer start, boolean sessionIdle) {
+    private void publishStopReading(long started, TransactionEvent event, @Nullable Integer start,
+            boolean sessionIdle) {
         Integer meterStop = event.meterWh();
         if (meterStop == null) {
             return;
         }
-        publish(CHANNEL_METER_STOP, new QuantityType<>(meterStop, Units.WATT_HOUR));
+        publish(started, CHANNEL_METER_STOP, new QuantityType<>(meterStop, Units.WATT_HOUR));
         if (start != null) {
             int total = meterStop - start;
             // A meter that was reset or replaced mid-session runs backwards.
             if (sessionIdle) {
-                publish(CHANNEL_SESSION_ENERGY,
+                publish(started, CHANNEL_SESSION_ENERGY,
                         total >= 0 ? new QuantityType<>(total, Units.WATT_HOUR) : UnDefType.UNDEF);
             }
             if (total >= 0) {
-                publish(CHANNEL_LAST_SESSION_ENERGY, new QuantityType<>(total, Units.WATT_HOUR));
+                publish(started, CHANNEL_LAST_SESSION_ENERGY, new QuantityType<>(total, Units.WATT_HOUR));
             }
         }
     }
 
-    private void publishStopTimestamp(TransactionEvent event) {
+    private void publishStopTimestamp(long started, TransactionEvent event) {
         ZonedDateTime timestamp = event.timestamp();
         if (timestamp != null) {
-            publish(CHANNEL_TIMESTAMP_STOP, new DateTimeType(timestamp));
+            publish(started, CHANNEL_TIMESTAMP_STOP, new DateTimeType(timestamp));
         }
     }
 
     /** Available means no transaction is running, so one still open here never had its StopTransaction. */
-    private void forgetOpenTransaction() {
+    private void forgetOpenTransaction(long started) {
         Integer stale = transactionId;
         if (stale == null) {
             return;
@@ -1505,7 +1513,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         transactionId = null;
         remoteTransactionId = null;
         meterStart = null;
-        publish(CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
+        publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
         OcppChargePointHandler cp = chargePoint;
         if (cp != null) {
             cp.transactionCompleted(stale);
