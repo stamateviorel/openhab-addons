@@ -14,7 +14,11 @@ package org.openhab.binding.ocpp.internal.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.openhab.binding.ocpp.internal.OcppBindingConstants.*;
@@ -37,6 +41,7 @@ import org.openhab.core.thing.binding.ThingHandlerCallback;
 
 import eu.chargetime.ocpp.model.core.ChargePointErrorCode;
 import eu.chargetime.ocpp.model.core.ChargePointStatus;
+import eu.chargetime.ocpp.model.core.MeterValuesRequest;
 import eu.chargetime.ocpp.model.core.StartTransactionRequest;
 import eu.chargetime.ocpp.model.core.StatusNotificationRequest;
 import eu.chargetime.ocpp.model.core.StopTransactionRequest;
@@ -103,7 +108,7 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionStarted(started(1, 100));
 
-        verify(connector).onTransactionStarted(any());
+        verify(connector).onTransactionStarted(anyLong(), any());
         verify(server, org.mockito.Mockito.never()).rememberTransaction(org.mockito.ArgumentMatchers.anyInt(), any(),
                 org.mockito.ArgumentMatchers.anyInt(), any(), any());
     }
@@ -116,7 +121,7 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionEnded(ended(100));
 
-        verify(connector).onTransactionEnded(any());
+        verify(connector).onTransactionEnded(anyLong(), any());
         verify(server).forgetTransaction(100);
     }
 
@@ -144,7 +149,29 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionUpdated(update);
 
-        verify(connector).onTransactionUpdated(update);
+        verify(connector).onTransactionUpdated(anyLong(), eq(update));
+    }
+
+    @Test
+    void aThingMovedToAnotherConnectorGetsNoMessageForTheOldOne() {
+        OcppConnectorHandler connector = mock(OcppConnectorHandler.class);
+        when(connector.runServing(1)).thenReturn(OcppConnectorHandler.NOT_SERVING);
+        handler.registerConnector(1, connector);
+        when(server.transactionConnector(100, "charger")).thenReturn(1);
+
+        handler.onStatusNotification(available());
+        handler.onMeterValues(Ocpp16Events.toMeterSample(new MeterValuesRequest(1)));
+        handler.onTransactionStarted(started(1, 100));
+        handler.onTransactionUpdated(new TransactionEvent(TransactionEvent.Kind.UPDATED, 1, 100, null, "CARD-X",
+                TokenType.CARD, null, null, null));
+        handler.onTransactionEnded(ended(100));
+
+        verify(connector, never()).onStatusNotification(anyLong(), any());
+        verify(connector, never()).onMeterValues(anyLong(), any());
+        verify(connector, never()).onTransactionStarted(anyLong(), any());
+        verify(connector, never()).onTransactionUpdated(anyLong(), any());
+        verify(connector, never()).onTransactionEnded(anyLong(), any());
+        verify(server, never()).connectorDiscovered(any(), anyInt());
     }
 
     @Test
@@ -167,7 +194,7 @@ class OcppTransactionRecoveryTest {
         when(server.meterStartOf(55, "charger")).thenReturn(1000);
         OcppConnectorHandler connector = realConnector(1);
 
-        connector.onStatusNotification(available());
+        connector.onStatusNotification(connector.runServing(1), available());
 
         verify(server).releaseTransaction(55);
     }
@@ -179,7 +206,7 @@ class OcppTransactionRecoveryTest {
         when(server.meterStartOf(55, "charger")).thenReturn(1000);
         OcppConnectorHandler connector = realConnector(1);
 
-        connector.onStatusNotification(available());
+        connector.onStatusNotification(connector.runServing(1), available());
 
         verify(server, org.mockito.Mockito.never()).forgetTransaction(55);
     }

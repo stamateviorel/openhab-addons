@@ -190,6 +190,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private final Object lock = new Object();
     private final Map<String, State> published = new ConcurrentHashMap<>();
     private volatile long lifecycle;
+    static final long NOT_SERVING = -1;
     private static final OcppCommands FALLBACK_COMMANDS = new Ocpp16Commands();
 
     private double pendingLimitAmps;
@@ -217,12 +218,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     @Override
     public void initialize() {
+        OcppConnectorConfiguration config = getConfigAs(OcppConnectorConfiguration.class);
         synchronized (published) {
             lifecycle++;
             published.clear();
+            connectorId = config.connectorId;
         }
-        OcppConnectorConfiguration config = getConfigAs(OcppConnectorConfiguration.class);
-        connectorId = config.connectorId;
         forceTxDefaultProfile = config.forceTxDefaultProfile;
         chargePointMax = PURPOSE_CHARGE_POINT_MAX.equalsIgnoreCase(config.profilePurpose.trim());
         stopRefusalLogged = false;
@@ -374,6 +375,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
             lifecycle++;
             published.clear();
             pendingPoll = null;
+        }
+    }
+
+    /**
+     * @return the current run if this handler still serves {@code connectorId}, else {@link #NOT_SERVING}; taken
+     *         together with the route so a message cannot land in a run that serves another connector
+     */
+    long runServing(int connectorId) {
+        synchronized (published) {
+            return this.connectorId == connectorId ? lifecycle : NOT_SERVING;
         }
     }
 
@@ -1310,8 +1321,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         return value >= 0 && value <= 3 ? value : null;
     }
 
-    public void onStatusNotification(StatusInfo info) {
-        long started = lifecycle;
+    public void onStatusNotification(long started, StatusInfo info) {
         ConnectorStatus status = info.status();
         // A bare 2.0.1 Occupied says only that a vehicle is present; the open transaction's events say more.
         if (info.bare() && status == ConnectorStatus.PREPARING && transactionId != null) {
@@ -1337,8 +1347,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         updateStatus(ThingStatus.ONLINE);
     }
 
-    public void onMeterValues(MeterSample sample) {
-        long started = lifecycle;
+    public void onMeterValues(long started, MeterSample sample) {
         Map<String, State> states = meterValues.toStates(sample);
         ensureDynamicChannels(states.keySet());
         states.forEach((channelId, state) -> publish(started, channelId, state));
@@ -1398,20 +1407,24 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    public void onTransactionStarted(TransactionEvent event) {
-        long started = lifecycle;
-        abandonRemoteStart();
-        pendingStartTag = null;
+    public void onTransactionStarted(long started, TransactionEvent event) {
         int transactionId = event.transactionId();
-        this.transactionId = transactionId;
-        this.remoteTransactionId = event.remoteId();
+        Integer meterStart = event.meterWh();
+        synchronized (published) {
+            if (started != lifecycle) {
+                return;
+            }
+            abandonRemoteStart();
+            pendingStartTag = null;
+            this.transactionId = transactionId;
+            this.remoteTransactionId = event.remoteId();
+            this.meterStart = meterStart;
+        }
         publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(transactionId));
         String idTag = event.idToken();
         if (idTag != null) {
             publish(started, CHANNEL_ID_TAG, new StringType(idTag));
         }
-        Integer meterStart = event.meterWh();
-        this.meterStart = meterStart;
         if (meterStart != null) {
             publish(started, CHANNEL_METER_START, new QuantityType<>(meterStart, Units.WATT_HOUR));
         }
@@ -1423,21 +1436,25 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    public void onTransactionUpdated(TransactionEvent event) {
-        long started = lifecycle;
+    public void onTransactionUpdated(long started, TransactionEvent event) {
         String remoteId = event.remoteId();
-        ForgottenTransaction late = forgotten;
-        if (late != null && late.transactionId() == event.transactionId()) {
-            // An update queued behind the Available that ended it must not reopen the transaction.
-            remoteId = null;
-        }
-        if (remoteId != null) {
-            Integer known = transactionId;
-            if (known == null || known != event.transactionId()) {
-                transactionId = event.transactionId();
-                publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
+        synchronized (published) {
+            if (started != lifecycle) {
+                return;
             }
-            remoteTransactionId = remoteId;
+            ForgottenTransaction late = forgotten;
+            if (late != null && late.transactionId() == event.transactionId()) {
+                // An update queued behind the Available that ended it must not reopen the transaction.
+                remoteId = null;
+            }
+            if (remoteId != null) {
+                Integer known = transactionId;
+                if (known == null || known != event.transactionId()) {
+                    transactionId = event.transactionId();
+                    publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
+                }
+                remoteTransactionId = remoteId;
+            }
         }
         String idTag = event.idToken();
         if (idTag != null) {
@@ -1456,23 +1473,27 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    public void onTransactionEnded(TransactionEvent event) {
-        long started = lifecycle;
-        ForgottenTransaction late = forgotten;
-        if (late != null && late.transactionId() == event.transactionId()) {
-            forgotten = null;
-            publishStopReading(started, event, late.meterStart(), transactionId == null);
+    public void onTransactionEnded(long started, TransactionEvent event) {
+        synchronized (published) {
+            if (started != lifecycle) {
+                return;
+            }
+            ForgottenTransaction late = forgotten;
+            if (late != null && late.transactionId() == event.transactionId()) {
+                forgotten = null;
+                publishStopReading(started, event, late.meterStart(), transactionId == null);
+                publishStopTimestamp(started, event);
+                return;
+            }
+            publishStopReading(started, event, meterStart, true);
+            // Energy totals must land before transaction-id clears, or a rule triggered by the end reads the mid-
+            // session value.
+            transactionId = null;
+            remoteTransactionId = null;
+            meterStart = null;
+            publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
             publishStopTimestamp(started, event);
-            return;
         }
-        publishStopReading(started, event, meterStart, true);
-        // Energy totals must land before transaction-id clears, or a rule triggered by the end reads the mid-
-        // session value.
-        transactionId = null;
-        remoteTransactionId = null;
-        meterStart = null;
-        publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
-        publishStopTimestamp(started, event);
         carryLimitPastTransaction();
     }
 
@@ -1505,18 +1526,20 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     /** Available means no transaction is running, so one still open here never had its StopTransaction. */
     private void forgetOpenTransaction(long started) {
-        Integer stale = transactionId;
-        if (stale == null) {
-            return;
-        }
-        forgotten = new ForgottenTransaction(stale, meterStart);
-        transactionId = null;
-        remoteTransactionId = null;
-        meterStart = null;
-        publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
-        OcppChargePointHandler cp = chargePoint;
-        if (cp != null) {
-            cp.transactionCompleted(stale);
+        synchronized (published) {
+            Integer stale = transactionId;
+            if (started != lifecycle || stale == null) {
+                return;
+            }
+            forgotten = new ForgottenTransaction(stale, meterStart);
+            transactionId = null;
+            remoteTransactionId = null;
+            meterStart = null;
+            publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
+            OcppChargePointHandler cp = chargePoint;
+            if (cp != null) {
+                cp.transactionCompleted(stale);
+            }
         }
         carryLimitPastTransaction();
     }

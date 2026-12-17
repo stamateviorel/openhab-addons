@@ -431,7 +431,7 @@ class OcppConnectorReadinessTest {
     @Test
     void aTransientStateDoesNotAutoUnlockWhenStuckRecoveryIsOff() {
         ready.set(true);
-        handler.onStatusNotification(Ocpp16Events.toStatusInfo(
+        handler.onStatusNotification(handler.runServing(1), Ocpp16Events.toStatusInfo(
                 new StatusNotificationRequest(1, ChargePointErrorCode.NoError, ChargePointStatus.Preparing)));
 
         verify(parent, org.mockito.Mockito.after(300).never()).send(argThat(r -> r instanceof UnlockConnectorRequest));
@@ -804,7 +804,7 @@ class OcppConnectorReadinessTest {
     void aNotSupportedTxProfileLeavesSmartChargingOn() {
         ready.set(true);
         refuseProfilesWith(ChargingProfileStatus.NotSupported);
-        handler.onTransactionStarted(Ocpp16Events
+        handler.onTransactionStarted(handler.runServing(1), Ocpp16Events
                 .toStarted(new StartTransactionRequest(1, "tag", 100, ZonedDateTime.now(ZoneOffset.UTC)), 7));
 
         handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(16, Units.AMPERE));

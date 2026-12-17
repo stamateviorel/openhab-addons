@@ -111,7 +111,8 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
 
     private final Logger logger = LoggerFactory.getLogger(OcppChargePointHandler.class);
     private final Map<Integer, OcppConnectorHandler> connectors = new ConcurrentHashMap<>();
-    private final Map<Integer, OcppConnectorHandler> transactions = new ConcurrentHashMap<>();
+    // Transaction id to the connector id it runs on.
+    private final Map<Integer, Integer> transactions = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<PendingSend> pendingSends = new ConcurrentLinkedQueue<>();
     private final Object dispatchLock = new Object();
     private final Deque<PendingSend> outbound = new ArrayDeque<>();
@@ -685,10 +686,10 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (connectorId <= 0) {
             return; // connectorId 0 is a charger-wide status; no per-connector channel for it
         }
-        OcppConnectorHandler connector = connectors.get(connectorId);
-        if (connector != null) {
-            connector.onStatusNotification(status);
-        } else {
+        Route route = route(connectorId);
+        if (route != null) {
+            route.connector().onStatusNotification(route.run(), status);
+        } else if (!connectors.containsKey(connectorId)) {
             OcppServerBridgeHandler serverHandler = server;
             if (serverHandler != null) {
                 serverHandler.connectorDiscovered(chargePointId, connectorId);
@@ -702,12 +703,30 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (connectorId <= 0) {
             return;
         }
-        OcppConnectorHandler connector = connectors.get(connectorId);
-        if (connector != null) {
-            connector.onMeterValues(sample);
+        Route route = route(connectorId);
+        if (route != null) {
+            route.connector().onMeterValues(route.run(), sample);
         } else {
             logger.debug("MeterValues for {} connector {} with no matching thing", chargePointId, connectorId);
         }
+    }
+
+    private record Route(OcppConnectorHandler connector, long run) {
+    }
+
+    /** The run is taken with the lookup, so a thing moved to another connector meanwhile gets nothing. */
+    private @Nullable Route route(int connectorId) {
+        OcppConnectorHandler connector = connectors.get(connectorId);
+        if (connector == null) {
+            return null;
+        }
+        long run = connector.runServing(connectorId);
+        if (run == OcppConnectorHandler.NOT_SERVING) {
+            logger.debug("Dropped a message for {} connector {}: its thing moved to another connector", chargePointId,
+                    connectorId);
+            return null;
+        }
+        return new Route(connector, run);
     }
 
     public void onHeartbeat() {
@@ -727,46 +746,43 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         Integer eventConnector = event.connectorId();
         int connectorId = eventConnector == null ? 0 : eventConnector;
         int transactionId = event.transactionId();
-        OcppConnectorHandler connector = connectors.get(connectorId);
-        if (connector != null) {
-            transactions.values().remove(connector);
-            transactions.put(transactionId, connector);
-            connector.onTransactionStarted(event);
+        Route route = route(connectorId);
+        if (route != null) {
+            transactions.values().remove(connectorId);
+            transactions.put(transactionId, connectorId);
+            route.connector().onTransactionStarted(route.run(), event);
         }
     }
 
     public void onTransactionUpdated(TransactionEvent event) {
         touch();
         int transactionId = event.transactionId();
-        OcppConnectorHandler connector = transactions.get(transactionId);
-        Integer connectorId = event.connectorId();
-        if (connector == null && connectorId != null) {
-            connector = connectors.get(connectorId);
-            if (connector != null) {
-                transactions.values().remove(connector);
-                transactions.put(transactionId, connector);
-            }
+        Integer known = transactions.get(transactionId);
+        Integer eventConnector = event.connectorId();
+        int connectorId = known != null ? known : eventConnector != null ? eventConnector : 0;
+        Route route = route(connectorId);
+        if (route == null) {
+            return;
         }
-        if (connector != null) {
-            connector.onTransactionUpdated(event);
+        if (known == null) {
+            transactions.values().remove(connectorId);
+            transactions.put(transactionId, connectorId);
         }
+        route.connector().onTransactionUpdated(route.run(), event);
     }
 
     public void onTransactionEnded(TransactionEvent event) {
         touch();
         int transactionId = event.transactionId();
-        OcppConnectorHandler connector = transactions.remove(transactionId);
+        Integer connectorId = transactions.remove(transactionId);
         OcppServerBridgeHandler serverHandler = server;
-        boolean ownsTransaction = connector != null;
-        if (connector == null && serverHandler != null) {
-            Integer connectorId = serverHandler.transactionConnector(transactionId, chargePointId);
-            if (connectorId != null) {
-                ownsTransaction = true;
-                connector = connectors.get(connectorId);
-            }
+        if (connectorId == null && serverHandler != null) {
+            connectorId = serverHandler.transactionConnector(transactionId, chargePointId);
         }
-        if (connector != null) {
-            connector.onTransactionEnded(event);
+        boolean ownsTransaction = connectorId != null;
+        Route route = connectorId != null ? route(connectorId) : null;
+        if (route != null) {
+            route.connector().onTransactionEnded(route.run(), event);
         }
         if (ownsTransaction && serverHandler != null) {
             serverHandler.forgetTransaction(transactionId);
