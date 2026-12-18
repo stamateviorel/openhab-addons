@@ -771,13 +771,16 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (connectorId == null && serverHandler != null) {
             connectorId = serverHandler.transactionConnector(transactionId, chargePointId);
         }
-        boolean ownsTransaction = connectorId != null;
-        Route route = connectorId != null ? route(connectorId) : null;
+        if (connectorId == null) {
+            return;
+        }
+        // Released first, so a connector re-initialising meanwhile cannot recover the transaction this ends.
+        if (serverHandler != null) {
+            serverHandler.forgetTransaction(transactionId);
+        }
+        Route route = route(connectorId);
         if (route != null) {
             route.connector().onTransactionEnded(route.connectorId(), event);
-        }
-        if (ownsTransaction && serverHandler != null) {
-            serverHandler.forgetTransaction(transactionId);
         }
     }
 

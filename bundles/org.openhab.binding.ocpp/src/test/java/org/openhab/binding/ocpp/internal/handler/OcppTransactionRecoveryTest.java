@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -28,6 +29,7 @@ import java.util.Map;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.openhab.binding.ocpp.internal.transport.Ocpp16Events;
 import org.openhab.binding.ocpp.internal.transport.event.StatusInfo;
 import org.openhab.binding.ocpp.internal.transport.event.TokenType;
@@ -122,6 +124,19 @@ class OcppTransactionRecoveryTest {
 
         verify(connector).onTransactionEnded(anyInt(), any());
         verify(server).forgetTransaction(100);
+    }
+
+    @Test
+    void aStopIsReleasedFromTheStoreBeforeTheConnectorSeesIt() {
+        OcppConnectorHandler connector = mock(OcppConnectorHandler.class);
+        handler.registerConnector(1, connector);
+        when(server.transactionConnector(100, "charger")).thenReturn(1);
+
+        handler.onTransactionEnded(ended(100));
+
+        InOrder order = inOrder(server, connector);
+        order.verify(server).forgetTransaction(100);
+        order.verify(connector).onTransactionEnded(anyInt(), any());
     }
 
     @Test

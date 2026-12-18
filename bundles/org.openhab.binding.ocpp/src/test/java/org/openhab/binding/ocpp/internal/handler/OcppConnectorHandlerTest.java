@@ -1271,6 +1271,7 @@ class OcppConnectorHandlerTest {
         command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
 
         handler.dispose();
+        when(chargePoint.isReady()).thenReturn(false);
         handler.initialize();
         slowRead.complete(new GetCompositeScheduleConfirmation(GetCompositeScheduleStatus.Rejected));
 
@@ -1808,10 +1809,10 @@ class OcppConnectorHandlerTest {
     @Test
     void aReadingRoutedBeforeTheThingMovedToAnotherConnectorIsNotReplayedByARefresh() {
         handler.initialize();
-        int run = 1;
+        int oldConnector = 1;
         moveToConnector2();
 
-        handler.onMeterValues(run, meterValues("Energy.Active.Import.Register", null, "kWh", "1.6"));
+        handler.onMeterValues(oldConnector, meterValues("Energy.Active.Import.Register", null, "kWh", "1.6"));
         clearInvocations(callback);
         command(CHANNEL_ENERGY_ACTIVE_IMPORT, RefreshType.REFRESH);
         command(CHANNEL_TIMESTAMP, RefreshType.REFRESH);
@@ -1825,11 +1826,11 @@ class OcppConnectorHandlerTest {
         OcppChargePointHandler chargePoint = attachReadyChargePoint();
         handler.initialize();
         startTransaction(7);
-        int run = 1;
+        int oldConnector = 1;
         moveToConnector2();
         startTransaction(2, 8);
 
-        handler.onStatusNotification(run, status(ChargePointStatus.Available));
+        handler.onStatusNotification(oldConnector, status(ChargePointStatus.Available));
         clearInvocations(callback, chargePoint);
         command(CHANNEL_TRANSACTION_ID, RefreshType.REFRESH);
         command(CHANNEL_CHARGING, OnOffType.OFF);
@@ -1844,14 +1845,14 @@ class OcppConnectorHandlerTest {
     void aStartOrStopRoutedBeforeTheThingMovedLeavesTheNextTransactionAlone() {
         OcppChargePointHandler chargePoint = attachReadyChargePoint();
         handler.initialize();
-        int run = 1;
+        int oldConnector = 1;
         moveToConnector2();
         startTransaction(2, 8);
 
-        handler.onTransactionEnded(run,
+        handler.onTransactionEnded(oldConnector,
                 Ocpp16Events.toEnded(new eu.chargetime.ocpp.model.core.StopTransactionRequest(1600,
                         java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC), 8), 8));
-        handler.onTransactionStarted(run,
+        handler.onTransactionStarted(oldConnector,
                 Ocpp16Events.toStarted(new eu.chargetime.ocpp.model.core.StartTransactionRequest(1, "tag", 100,
                         java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC)), 9));
         clearInvocations(callback, chargePoint);
@@ -1911,11 +1912,11 @@ class OcppConnectorHandlerTest {
     @Test
     void aStatusRoutedBeforeTheThingMovedLeavesTheNewRunAlone() {
         handler.initialize();
-        int run = 1;
+        int oldConnector = 1;
         moveToConnector2();
         clearInvocations(callback);
 
-        handler.onStatusNotification(run, status(ChargePointStatus.Preparing));
+        handler.onStatusNotification(oldConnector, status(ChargePointStatus.Preparing));
 
         verify(callback, never()).statusUpdated(any(), any());
     }
@@ -1923,11 +1924,11 @@ class OcppConnectorHandlerTest {
     @Test
     void aReadingRoutedBeforeTheThingMovedAddsNoChannel() {
         handler.initialize();
-        int run = 1;
+        int oldConnector = 1;
         moveToConnector2();
         clearInvocations(callback);
 
-        handler.onMeterValues(run, meterValues("SoC", null, "Percent", "62"));
+        handler.onMeterValues(oldConnector, meterValues("SoC", null, "Percent", "62"));
 
         verify(callback, never()).thingUpdated(any());
         verify(callback, never()).statusUpdated(any(), any());
@@ -2156,6 +2157,128 @@ class OcppConnectorHandlerTest {
                 .send(argThat(r -> r instanceof SetChargingProfileRequest request && sentLimit(request) == 10));
     }
 
+    @Test
+    void aPauseHeldInATransactionSurvivesAConfigEditAndHoldsForTheNextCharge() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        startTransaction(7);
+        command(CHANNEL_PAUSE, OnOffType.ON);
+        when(chargePoint.recoverTransactionId(1)).thenReturn(7);
+        handler.thingUpdated(thing);
+        clearInvocations(chargePoint);
+
+        endTransaction(7);
+
+        SetChargingProfileRequest carried = lastProfile(chargePoint);
+        assertEquals(ChargingProfilePurposeType.TxDefaultProfile,
+                carried.getCsChargingProfiles().getChargingProfilePurpose());
+        assertEquals(0.0, sentLimit(carried));
+    }
+
+    @Test
+    void aLimitCarriedPastAStopStillGoesOutWhenAConfigEditLandsBeforeIt() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        startTransaction(7);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        AtomicBoolean edited = new AtomicBoolean();
+        // The edit lands between the stop's bookkeeping and the re-send it asked for.
+        when(chargePoint.isReady()).thenAnswer(invocation -> {
+            if (edited.compareAndSet(false, true)) {
+                clearInvocations(chargePoint);
+                handler.thingUpdated(thing);
+            }
+            return true;
+        });
+
+        endTransaction(7);
+
+        assertTrue(edited.get());
+        SetChargingProfileRequest carried = lastProfile(chargePoint);
+        assertEquals(ChargingProfilePurposeType.TxDefaultProfile,
+                carried.getCsChargingProfiles().getChargingProfilePurpose());
+        assertEquals(10.0, sentLimit(carried));
+    }
+
+    @Test
+    void aConfigEditDuringAChargeLeavesTheTransactionIdAlone() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        startTransaction(7);
+        when(chargePoint.recoverTransactionId(1)).thenReturn(7);
+        clearInvocations(callback);
+
+        handler.thingUpdated(thing);
+
+        verify(callback, never()).stateUpdated(eq(new ChannelUID(THING_UID, CHANNEL_TRANSACTION_ID)),
+                eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void aProfileInFlightWhenTheConfigIsEditedIsSentAgain() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = holdFirstProfile(chargePoint);
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        handler.thingUpdated(thing);
+
+        answer.completeExceptionally(new java.util.concurrent.TimeoutException("no answer"));
+
+        verify(chargePoint, times(2))
+                .send(argThat(r -> r instanceof SetChargingProfileRequest request && sentLimit(request) == 10));
+    }
+
+    @Test
+    void aLimitWaitingOutTheMinimumIntervalIsSentAfterAConfigEdit() {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("profileMinIntervalMs", 3_600_000)));
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(12));
+        when(thing.getConfiguration()).thenReturn(new Configuration());
+
+        handler.thingUpdated(thing);
+
+        verify(chargePoint)
+                .send(argThat(r -> r instanceof SetChargingProfileRequest request && sentLimit(request) == 12));
+    }
+
+    @Test
+    void aLimitCommandedWhileTheThingIsDisposedGoesOutFromTheNextRun() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        doAnswer(invocation -> {
+            command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+            return null;
+        }).when(chargePoint).unregisterConnector(anyInt(), any());
+
+        handler.dispose();
+        verify(chargePoint, never()).send(argThat(r -> r instanceof SetChargingProfileRequest));
+        handler.initialize();
+
+        verify(chargePoint)
+                .send(argThat(r -> r instanceof SetChargingProfileRequest request && sentLimit(request) == 10));
+    }
+
+    @Test
+    void aBridgeComingOnlineAfterDisposeDoesNotRegisterTheConnectorAgain() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        handler.initialize();
+        handler.dispose();
+        clearInvocations(chargePoint);
+
+        handler.bridgeStatusChanged(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+
+        verify(chargePoint, never()).registerConnector(anyInt(), any());
+        verify(chargePoint, never()).send(any());
+    }
+
     private void moveToConnector2() {
         when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("connectorId", 2)));
         handler.thingUpdated(thing);
@@ -2187,6 +2310,7 @@ class OcppConnectorHandlerTest {
         command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
         verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest));
         handler.dispose();
+        when(chargePoint.isReady()).thenReturn(false);
         handler.initialize();
         handler.bridgeStatusChanged(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
 
@@ -2215,6 +2339,7 @@ class OcppConnectorHandlerTest {
         command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
         verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest));
         assertTrue(disposed.get());
+        when(chargePoint.isReady()).thenReturn(false);
         handler.initialize();
         handler.bridgeStatusChanged(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
 
@@ -2225,29 +2350,37 @@ class OcppConnectorHandlerTest {
     }
 
     @Test
-    void aMeterPollOutstandingAtDisposeDoesNotHoldBackPollingAfterReinitialize() throws InterruptedException {
+    void aMeterPollOutstandingAtDisposeDoesNotHoldBackPollingAfterReinitialize() {
         when(thing.getConfiguration())
                 .thenReturn(new Configuration(Map.of("refreshInterval", new java.math.BigDecimal(1))));
         OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
+        doReturn(mock(ScheduledFuture.class)).when(timer).scheduleWithFixedDelay(any(Runnable.class), anyLong(),
+                anyLong(), any());
+        handler.pollScheduler = timer;
         AtomicInteger polls = new AtomicInteger();
-        CountDownLatch disposedWhileSending = new CountDownLatch(1);
         when(chargePoint.send(argThat(OcppConnectorHandlerTest::isMeterPoll))).thenAnswer(invocation -> {
             if (polls.incrementAndGet() == 2) {
                 handler.dispose();
-                disposedWhileSending.countDown();
             }
             return new CompletableFuture<>();
         });
         handler.initialize();
-        verify(chargePoint, timeout(3000)).send(argThat(OcppConnectorHandlerTest::isMeterPoll));
+        lastPollTask(timer, 1).run();
 
         handler.dispose();
         handler.initialize();
-        assertTrue(disposedWhileSending.await(3, TimeUnit.SECONDS));
+        lastPollTask(timer, 2).run();
         handler.initialize();
+        lastPollTask(timer, 3).run();
 
-        verify(chargePoint, timeout(3000).times(3)).send(argThat(OcppConnectorHandlerTest::isMeterPoll));
-        handler.dispose();
+        verify(chargePoint, times(3)).send(argThat(OcppConnectorHandlerTest::isMeterPoll));
+    }
+
+    private static Runnable lastPollTask(ScheduledExecutorService timer, int scheduled) {
+        ArgumentCaptor<Runnable> task = ArgumentCaptor.forClass(Runnable.class);
+        verify(timer, times(scheduled)).scheduleWithFixedDelay(task.capture(), anyLong(), anyLong(), any());
+        return task.getValue();
     }
 
     private static boolean isMeterPoll(@Nullable Request request) {
