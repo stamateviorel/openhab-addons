@@ -15,7 +15,6 @@ package org.openhab.binding.ocpp.internal.handler;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -108,7 +107,7 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionStarted(started(1, 100));
 
-        verify(connector).onTransactionStarted(anyLong(), any());
+        verify(connector).onTransactionStarted(anyInt(), any());
         verify(server, org.mockito.Mockito.never()).rememberTransaction(org.mockito.ArgumentMatchers.anyInt(), any(),
                 org.mockito.ArgumentMatchers.anyInt(), any(), any());
     }
@@ -121,7 +120,7 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionEnded(ended(100));
 
-        verify(connector).onTransactionEnded(anyLong(), any());
+        verify(connector).onTransactionEnded(anyInt(), any());
         verify(server).forgetTransaction(100);
     }
 
@@ -149,7 +148,7 @@ class OcppTransactionRecoveryTest {
 
         handler.onTransactionUpdated(update);
 
-        verify(connector).onTransactionUpdated(anyLong(), eq(update));
+        verify(connector).onTransactionUpdated(anyInt(), eq(update));
     }
 
     @Test
@@ -166,11 +165,11 @@ class OcppTransactionRecoveryTest {
                 TokenType.CARD, null, null, null));
         handler.onTransactionEnded(ended(100));
 
-        verify(connector, never()).onStatusNotification(anyLong(), any());
-        verify(connector, never()).onMeterValues(anyLong(), any());
-        verify(connector, never()).onTransactionStarted(anyLong(), any());
-        verify(connector, never()).onTransactionUpdated(anyLong(), any());
-        verify(connector, never()).onTransactionEnded(anyLong(), any());
+        verify(connector, never()).onStatusNotification(anyInt(), any());
+        verify(connector, never()).onMeterValues(anyInt(), any());
+        verify(connector, never()).onTransactionStarted(anyInt(), any());
+        verify(connector, never()).onTransactionUpdated(anyInt(), any());
+        verify(connector, never()).onTransactionEnded(anyInt(), any());
         verify(server, never()).connectorDiscovered(any(), anyInt());
     }
 
@@ -194,7 +193,7 @@ class OcppTransactionRecoveryTest {
         when(server.meterStartOf(55, "charger")).thenReturn(1000);
         OcppConnectorHandler connector = realConnector(1);
 
-        connector.onStatusNotification(connector.runServing(1), available());
+        connector.onStatusNotification(1, available());
 
         verify(server).releaseTransaction(55);
     }
@@ -206,7 +205,7 @@ class OcppTransactionRecoveryTest {
         when(server.meterStartOf(55, "charger")).thenReturn(1000);
         OcppConnectorHandler connector = realConnector(1);
 
-        connector.onStatusNotification(connector.runServing(1), available());
+        connector.onStatusNotification(1, available());
 
         verify(server, org.mockito.Mockito.never()).forgetTransaction(55);
     }
