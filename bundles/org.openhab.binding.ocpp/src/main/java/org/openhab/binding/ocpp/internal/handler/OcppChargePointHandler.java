@@ -376,22 +376,14 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
      * @return that connector's id when it is not {@code connectorId}, else 0
      */
     public int otherChargePointMaxConnector(int connectorId) {
-        int lowest = connectors.entrySet().stream().filter(e -> e.getValue().sendsChargePointMax())
+        int lowest = connectors.entrySet().stream().filter(e -> e.getValue().sendsChargePointMax(e.getKey()))
                 .mapToInt(Map.Entry::getKey).min().orElse(connectorId);
         return lowest < connectorId ? lowest : 0;
     }
 
     public @Nullable ExternalMeter externalMeter(int connectorId) {
         OcppConnectorHandler connector = connectors.get(connectorId);
-        if (connector == null) {
-            return null;
-        }
-        String item = connector.getExternalEnergyItem();
-        if (item.isBlank()) {
-            return null;
-        }
-        String type = connector.getExternalMeterType();
-        return new ExternalMeter(item, type.startsWith("power"), type.contains("kw"));
+        return connector != null ? connector.externalMeter(connectorId) : null;
     }
 
     /**

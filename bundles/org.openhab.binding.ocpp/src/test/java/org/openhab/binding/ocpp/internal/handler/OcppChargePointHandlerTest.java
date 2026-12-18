@@ -80,8 +80,8 @@ class OcppChargePointHandlerTest {
     /** A charger has one ChargePointMaxProfile: with two connectors set to send it, the lower one keeps it. */
     @Test
     void theLowerConnectorKeepsTheChargePointMaxProfileWhenTwoAreSetToIt() {
-        when(connector1.sendsChargePointMax()).thenReturn(true);
-        when(connector2.sendsChargePointMax()).thenReturn(true);
+        when(connector1.sendsChargePointMax(1)).thenReturn(true);
+        when(connector2.sendsChargePointMax(2)).thenReturn(true);
 
         assertEquals(0, handler.otherChargePointMaxConnector(1));
         assertEquals(1, handler.otherChargePointMaxConnector(2));
@@ -89,7 +89,7 @@ class OcppChargePointHandlerTest {
 
     @Test
     void aSingleChargePointMaxConnectorKeepsItWhateverItsNumber() {
-        when(connector2.sendsChargePointMax()).thenReturn(true);
+        when(connector2.sendsChargePointMax(2)).thenReturn(true);
 
         assertEquals(0, handler.otherChargePointMaxConnector(2));
     }
