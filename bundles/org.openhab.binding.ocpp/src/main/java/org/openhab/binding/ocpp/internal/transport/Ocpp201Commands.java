@@ -12,8 +12,10 @@
  */
 package org.openhab.binding.ocpp.internal.transport;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -140,14 +142,16 @@ public class Ocpp201Commands implements OcppCommands {
 
     @Override
     public Request triggerStatusNotification(int connectorId) {
-        TriggerMessageRequest request = new TriggerMessageRequest(MessageTriggerEnum.StatusNotification);
-        request.setEvse(new EVSE(connectorId));
-        return request;
+        return trigger(MessageTriggerEnum.StatusNotification, connectorId);
     }
 
     @Override
     public Request triggerMeterValues(int connectorId) {
-        TriggerMessageRequest request = new TriggerMessageRequest(MessageTriggerEnum.MeterValues);
+        return trigger(MessageTriggerEnum.MeterValues, connectorId);
+    }
+
+    private static Request trigger(MessageTriggerEnum message, int connectorId) {
+        TriggerMessageRequest request = new TriggerMessageRequest(message);
         request.setEvse(new EVSE(connectorId));
         return request;
     }
@@ -184,20 +188,21 @@ public class Ocpp201Commands implements OcppCommands {
 
     @Override
     public Request clearChargingProfile(int connectorId) {
-        ClearChargingProfile criteria = new ClearChargingProfile();
-        criteria.setEvseId(connectorId);
-        criteria.setStackLevel(STACK_LEVEL);
-        ClearChargingProfileRequest request = new ClearChargingProfileRequest();
-        request.setChargingProfileCriteria(criteria);
-        return request;
+        return clearProfiles(connectorId, null);
     }
 
     @Override
     public Request clearDefaultChargingProfile(int connectorId) {
+        return clearProfiles(connectorId, ChargingProfilePurposeEnum.TxDefaultProfile);
+    }
+
+    private static Request clearProfiles(int connectorId, @Nullable ChargingProfilePurposeEnum purpose) {
         ClearChargingProfile criteria = new ClearChargingProfile();
         criteria.setEvseId(connectorId);
         criteria.setStackLevel(STACK_LEVEL);
-        criteria.setChargingProfilePurpose(ChargingProfilePurposeEnum.TxDefaultProfile);
+        if (purpose != null) {
+            criteria.setChargingProfilePurpose(purpose);
+        }
         ClearChargingProfileRequest request = new ClearChargingProfileRequest();
         request.setChargingProfileCriteria(criteria);
         return request;
@@ -295,16 +300,9 @@ public class Ocpp201Commands implements OcppCommands {
     public boolean isAccepted(@Nullable Confirmation confirmation) {
         if (confirmation instanceof SetVariablesResponse variables) {
             SetVariableResult[] results = variables.getSetVariableResult();
-            if (results == null || results.length == 0) {
-                return false;
-            }
-            for (SetVariableResult result : results) {
-                if (result.getAttributeStatus() != SetVariableStatusEnum.Accepted
-                        && result.getAttributeStatus() != SetVariableStatusEnum.RebootRequired) {
-                    return false;
-                }
-            }
-            return true;
+            return results != null && results.length > 0
+                    && !anyResult(confirmation, status -> status != SetVariableStatusEnum.Accepted
+                            && status != SetVariableStatusEnum.RebootRequired);
         }
         if (confirmation instanceof SetChargingProfileResponse profile) {
             return profile.getStatus() == ChargingProfileStatusEnum.Accepted;
@@ -348,17 +346,11 @@ public class Ocpp201Commands implements OcppCommands {
             return false;
         }
         SetVariableResult[] results = variables.getSetVariableResult();
-        if (results == null || results.length == 0) {
-            return true;
-        }
-        for (SetVariableResult result : results) {
-            SetVariableStatusEnum status = result.getAttributeStatus();
-            if (status == SetVariableStatusEnum.UnknownComponent || status == SetVariableStatusEnum.UnknownVariable
-                    || status == SetVariableStatusEnum.NotSupportedAttributeType) {
-                return true;
-            }
-        }
-        return false;
+        return results == null || results.length == 0
+                || anyResult(confirmation,
+                        status -> status == SetVariableStatusEnum.UnknownComponent
+                                || status == SetVariableStatusEnum.UnknownVariable
+                                || status == SetVariableStatusEnum.NotSupportedAttributeType);
     }
 
     private static IdToken idTokenOf(String idToken, TokenType type) {
@@ -371,18 +363,13 @@ public class Ocpp201Commands implements OcppCommands {
 
     @Override
     public boolean isValueRejected(@Nullable Confirmation confirmation) {
-        if (!(confirmation instanceof SetVariablesResponse variables)) {
-            return false;
-        }
-        SetVariableResult[] results = variables.getSetVariableResult();
-        if (results == null) {
-            return false;
-        }
-        for (SetVariableResult result : results) {
-            if (result.getAttributeStatus() == SetVariableStatusEnum.Rejected) {
-                return true;
-            }
-        }
-        return false;
+        return anyResult(confirmation, status -> status == SetVariableStatusEnum.Rejected);
+    }
+
+    private static boolean anyResult(@Nullable Confirmation confirmation, Predicate<SetVariableStatusEnum> test) {
+        SetVariableResult[] results = confirmation instanceof SetVariablesResponse variables
+                ? variables.getSetVariableResult()
+                : null;
+        return results != null && Arrays.stream(results).map(SetVariableResult::getAttributeStatus).anyMatch(test);
     }
 }

@@ -39,13 +39,18 @@ class Ocpp201EventsTest {
 
     @Test
     void measurandsCarryTheirWireSpelling() {
-        Map<MeasurandEnum, String> expected = Map.of(MeasurandEnum.EnergyActiveImportRegister,
-                "Energy.Active.Import.Register", MeasurandEnum.EnergyActiveImportInterval,
-                "Energy.Active.Import.Interval", MeasurandEnum.CurrentImport, "Current.Import",
-                MeasurandEnum.CurrentOffered, "Current.Offered", MeasurandEnum.PowerActiveImport, "Power.Active.Import",
-                MeasurandEnum.PowerOffered, "Power.Offered", MeasurandEnum.PowerFactor, "Power.Factor",
-                MeasurandEnum.Voltage, "Voltage", MeasurandEnum.Frequency, "Frequency", MeasurandEnum.SoC, "SoC");
-        expected.forEach((measurand, wire) -> assertEquals(wire, Ocpp201Events.wireName(measurand)));
+        String[] expected = { "Current.Export", "Current.Import", "Current.Offered", "Energy.Active.Export.Register",
+                "Energy.Active.Import.Register", "Energy.Reactive.Export.Register", "Energy.Reactive.Import.Register",
+                "Energy.Active.Export.Interval", "Energy.Active.Import.Interval", "Energy.Active.Net",
+                "Energy.Reactive.Export.Interval", "Energy.Reactive.Import.Interval", "Energy.Reactive.Net",
+                "Energy.Apparent.Net", "Energy.Apparent.Import", "Energy.Apparent.Export", "Frequency",
+                "Power.Active.Export", "Power.Active.Import", "Power.Factor", "Power.Offered", "Power.Reactive.Export",
+                "Power.Reactive.Import", "SoC", "Voltage" };
+        MeasurandEnum[] measurands = MeasurandEnum.values();
+        assertEquals(expected.length, measurands.length, "a library upgrade added or removed a measurand");
+        for (int i = 0; i < measurands.length; i++) {
+            assertEquals(expected[i], Ocpp201Events.wireName(measurands[i]));
+        }
     }
 
     @Test

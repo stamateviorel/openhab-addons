@@ -377,9 +377,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         // Refused before the replay guard records it, so a retransmitted refused start is refused again.
         if (!authorized && kind == TransactionEvent.Kind.STARTED) {
             logger.debug("TransactionEvent {} from session {} tx {} refused", kind, sessionIndex, remoteId);
-            TransactionEventResponse refused = new TransactionEventResponse();
-            refused.setIdTokenInfo(new IdTokenInfo(AuthorizationStatusEnum.Invalid));
-            return refused;
+            return refused();
         }
         if (remoteId != null && isReplay(sessionIndex, remoteId, request.getSeqNo())) {
             logger.debug("TransactionEvent {} for {} seq {} already seen (offline={}); not counted again", kind,
@@ -390,16 +388,15 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         if (transactionId <= 0) {
             logger.warn("TransactionEvent {} from session {} tx {} refused: no transaction id available", kind,
                     sessionIndex, remoteId);
-            TransactionEventResponse refused = new TransactionEventResponse();
-            refused.setIdTokenInfo(new IdTokenInfo(AuthorizationStatusEnum.Invalid));
-            return refused;
+            return refused();
         }
         logger.debug("TransactionEvent {} from session {} tx {} -> id {} ({})", kind, sessionIndex, remoteId,
                 transactionId, authorized ? "accepted" : "invalid");
 
         Integer connectorId = connectorOf(sessionIndex, request.getEvse(), remoteId, transactionId);
         ConnectorStatus chargingState = info == null ? null : Ocpp201Events.toConnectorStatus(info.getChargingState());
-        Integer meterWh = meterWhOf(request);
+        List<MeterSample.Block> blocks = Ocpp201Events.toMeterSample(0, request.getMeterValue()).blocks();
+        Integer meterWh = meterWhOf(blocks);
         String reason = info == null || info.getStoppedReason() == null ? null : info.getStoppedReason().name();
         // A token refused on a later event must not become the session's owner downstream.
         TransactionEvent event = new TransactionEvent(kind, connectorId, transactionId, remoteId,
@@ -409,9 +406,8 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         if (connectorId != null) {
             // A 2.0.1 TransactionEvent carries meter values and charging state on every kind, not only
             // Updated.
-            MeterSample values = Ocpp201Events.toMeterSample(connectorId, request.getMeterValue());
-            MeterSample sample = new MeterSample(connectorId, values.blocks(), transactionId);
-            if (!sample.blocks().isEmpty()) {
+            MeterSample sample = new MeterSample(connectorId, blocks, transactionId);
+            if (!blocks.isEmpty()) {
                 deliver("TransactionEvent[MeterValues]", sessionIndex,
                         () -> listener.onMeterValues(sessionIndex, sample));
             }
@@ -428,6 +424,12 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         }
 
         return authorizationOf(idToken, authorized);
+    }
+
+    private static TransactionEventResponse refused() {
+        TransactionEventResponse response = new TransactionEventResponse();
+        response.setIdTokenInfo(new IdTokenInfo(AuthorizationStatusEnum.Invalid));
+        return response;
     }
 
     private static TransactionEventResponse authorizationOf(@Nullable String idToken, boolean authorized) {
@@ -498,8 +500,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         return identity(session) + "/" + remoteId;
     }
 
-    private static @Nullable Integer meterWhOf(TransactionEventRequest request) {
-        List<MeterSample.Block> blocks = Ocpp201Events.toMeterSample(0, request.getMeterValue()).blocks();
+    private static @Nullable Integer meterWhOf(List<MeterSample.Block> blocks) {
         for (int i = blocks.size() - 1; i >= 0; i--) {
             for (MeterSample.Reading reading : blocks.get(i).readings()) {
                 String measurand = reading.measurand();
