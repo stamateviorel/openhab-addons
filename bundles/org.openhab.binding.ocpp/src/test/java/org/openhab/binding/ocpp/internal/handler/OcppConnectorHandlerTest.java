@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1146,6 +1147,37 @@ class OcppConnectorHandlerTest {
         command(CHANNEL_PAUSE, OnOffType.OFF);
 
         assertEquals(32.0, sentLimit(lastProfile(chargePoint)));
+    }
+
+    @Test
+    void liftingAPauseThatWentUnansweredIsWrittenWhateverTheReadSays() {
+        OcppChargePointHandler chargePoint = chargerApplying(32.0);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(32));
+        when(chargePoint.send(argThat(r -> r instanceof SetChargingProfileRequest && sentLimit(r) == 0.0)))
+                .thenReturn(CompletableFuture.failedFuture(new TimeoutException()));
+        command(CHANNEL_PAUSE, OnOffType.ON);
+        clearInvocations(chargePoint);
+
+        command(CHANNEL_PAUSE, OnOffType.OFF);
+
+        verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest && sentLimit(r) == 32.0));
+    }
+
+    @Test
+    void anOlderLimitAcceptedWhileANewerOneIsOnItsWayIsNotTakenForTheStoredDefault() {
+        OcppChargePointHandler chargePoint = chargerApplying(10.0);
+        CompletableFuture<Confirmation> older = new CompletableFuture<>();
+        CompletableFuture<Confirmation> newer = new CompletableFuture<>();
+        when(chargePoint.send(argThat(r -> r instanceof SetChargingProfileRequest))).thenReturn(older)
+                .thenReturn(newer);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(12));
+        older.complete(new SetChargingProfileConfirmation(ChargingProfileStatus.Accepted));
+        clearInvocations(chargePoint);
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+
+        verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest));
     }
 
     @Test

@@ -1009,6 +1009,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
         OcppCommands commands = commands();
         Integer requestedPhases = claim.numberPhases();
         boolean persists = claim.persists();
+        if (persists) {
+            // Unknown until this write is accepted: one that times out may still have been applied.
+            storedDefault = null;
+        }
         // Only a refusal of the plainest profile says the charger lacks SmartCharging: a TxProfile, a limit in
         // watts or a phase count can each be refused on their own by a charger that takes a current default.
         // The library puts three phases on a period that names none, so 3 is the plain form too.
@@ -1084,7 +1088,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
         profileLanded();
         publishAcceptedLimit(claim);
         if (persists) {
-            storedDefault = StoredDefault.of(claim);
+            synchronized (lock) {
+                // A newer write on its way makes what the charger will hold unknown again.
+                if (claim.generation() == profileGeneration) {
+                    storedDefault = StoredDefault.of(claim);
+                }
+            }
         }
         return true;
     }
@@ -1269,6 +1278,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     private void clearProfile(ProfileClaim claim) {
         OcppCommands commands = commands();
+        storedDefault = null;
         dispatch(commands.clearChargingProfile(claim.connectorId(), claim.chargePointMax()), "ClearChargingProfile")
                 .whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
