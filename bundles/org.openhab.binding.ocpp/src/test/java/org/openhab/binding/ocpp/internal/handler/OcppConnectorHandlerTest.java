@@ -2548,4 +2548,169 @@ class OcppConnectorHandlerTest {
         assertChannel(CHANNEL_SESSION_ENERGY,
                 new org.openhab.core.library.types.QuantityType<>(300, org.openhab.core.library.unit.Units.WATT_HOUR));
     }
+
+    @Test
+    void aLimitSurvivesAChargeWhoseStopNeverArrived() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        startTransaction(7);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        clearInvocations(chargePoint);
+
+        startTransaction(8);
+
+        verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest set && set.getCsChargingProfiles()
+                .getChargingProfilePurpose() == eu.chargetime.ocpp.model.core.ChargingProfilePurposeType.TxDefaultProfile
+                && set.getCsChargingProfiles().getChargingSchedule().getChargingSchedulePeriod()[0].getLimit() == 10));
+    }
+
+    @Test
+    void aStartSentAgainForTheSameChargeKeepsThePause() {
+        OcppChargePointHandler chargePoint = attachWithStartLimit(8);
+        var start = new eu.chargetime.ocpp.model.core.StartTransactionRequest(1, "tag", 100,
+                java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC));
+        handler.onTransactionStarted(1, Ocpp16Events.toStarted(start, 7));
+        command(CHANNEL_PAUSE, OnOffType.ON);
+        clearInvocations(chargePoint);
+
+        handler.onTransactionStarted(1, Ocpp16Events.toStarted(start, 8));
+
+        verify(chargePoint).send(argThat(r -> r instanceof SetChargingProfileRequest set
+                && set.getCsChargingProfiles().getChargingSchedule().getChargingSchedulePeriod()[0].getLimit() == 0));
+    }
+
+    @Test
+    void aStopWaitsForAChargerThatIsNotReady() {
+        OcppChargePointHandler chargePoint = attachWithTransaction(7);
+        when(chargePoint.isReady()).thenReturn(false);
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+
+        when(chargePoint.isReady()).thenReturn(true);
+        handler.onChargePointReady();
+
+        verify(chargePoint).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+    }
+
+    @Test
+    void aStopLostWithTheConnectionIsSentOnceMoreAndNotAfterItsAnswer() {
+        OcppChargePointHandler chargePoint = attachWithTransaction(7);
+        when(chargePoint.send(argThat(OcppConnectorHandlerTest::isRemoteStop)))
+                .thenReturn(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException("no answer")))
+                .thenReturn(CompletableFuture.completedFuture(stopAnswer(true)));
+
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        handler.onChargePointReady();
+        handler.onChargePointReady();
+
+        verify(chargePoint, times(2)).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+    }
+
+    @Test
+    void aStopThatWaitsIsDroppedByANewStartOrANewCharge() {
+        OcppChargePointHandler chargePoint = attachWithTransaction(7);
+        when(chargePoint.isReady()).thenReturn(false);
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        startTransaction(8);
+        when(chargePoint.isReady()).thenReturn(true);
+        handler.onChargePointReady();
+
+        when(chargePoint.isReady()).thenReturn(false);
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        command(CHANNEL_CHARGING, OnOffType.ON);
+        when(chargePoint.isReady()).thenReturn(true);
+        handler.onChargePointReady();
+
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+    }
+
+    @Test
+    void aStartLostWithTheConnectionIsRetriedOnceTheChargerIsBack() {
+        when(thing.getConfiguration()).thenReturn(new org.openhab.core.config.core.Configuration(
+                java.util.Map.of("remoteStartRetries", new java.math.BigDecimal(2))));
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        // Down when the start fails and at the first retry, back for the second.
+        when(chargePoint.isReady()).thenReturn(true, false, true);
+        when(chargePoint.send(argThat(OcppConnectorHandlerTest::isRemoteStart)))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("disconnected")))
+                .thenReturn(CompletableFuture.completedFuture(mock(eu.chargetime.ocpp.model.Confirmation.class)));
+
+        command(CHANNEL_CHARGING, OnOffType.ON);
+
+        verify(chargePoint, timeout(15000).times(2)).send(argThat(OcppConnectorHandlerTest::isRemoteStart));
+    }
+
+    @Test
+    void aStopNobodyAnsweredIsNotRepeatedHoursLater() {
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+        handler = new OcppConnectorHandler(thing) {
+            @Override
+            long currentTimeMillis() {
+                return now.get();
+            }
+        };
+        handler.setCallback(callback);
+        OcppChargePointHandler chargePoint = attachWithTransaction(7);
+        when(chargePoint.send(argThat(OcppConnectorHandlerTest::isRemoteStop)))
+                .thenReturn(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException("no answer")));
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+
+        now.addAndGet(OcppConnectorHandler.UNANSWERED_STOP_MILLIS + 1);
+        handler.onChargePointReady();
+
+        verify(chargePoint).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+
+        // One that never went out has not been overtaken by anything: the charger was away all along.
+        when(chargePoint.isReady()).thenReturn(false);
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        now.addAndGet(OcppConnectorHandler.UNANSWERED_STOP_MILLIS + 1);
+        when(chargePoint.isReady()).thenReturn(true);
+        handler.onChargePointReady();
+
+        verify(chargePoint, times(2)).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+    }
+
+    @Test
+    void aStopFollowsAChargeWhoseStartIsSentAgain() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        when(chargePoint.send(argThat(OcppConnectorHandlerTest::isRemoteStop)))
+                .thenReturn(CompletableFuture.completedFuture(stopAnswer(false)));
+        handler.initialize();
+        var start = new eu.chargetime.ocpp.model.core.StartTransactionRequest(1, "tag", 100,
+                java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC));
+        handler.onTransactionStarted(1, Ocpp16Events.toStarted(start, 7));
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+
+        handler.onTransactionStarted(1, Ocpp16Events.toStarted(start, 8));
+
+        verify(chargePoint, timeout(10000))
+                .send(argThat(r -> r instanceof eu.chargetime.ocpp.model.core.RemoteStopTransactionRequest stop
+                        && stop.getTransactionId() == 8));
+    }
+
+    private static eu.chargetime.ocpp.model.Confirmation stopAnswer(boolean accepted) {
+        return new eu.chargetime.ocpp.model.core.RemoteStopTransactionConfirmation(
+                accepted ? eu.chargetime.ocpp.model.core.RemoteStartStopStatus.Accepted
+                        : eu.chargetime.ocpp.model.core.RemoteStartStopStatus.Rejected);
+    }
+
+    private OcppChargePointHandler attachWithTransaction(int transactionId) {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(1)).thenReturn(null);
+        handler.initialize();
+        startTransaction(transactionId);
+        return chargePoint;
+    }
+
+    private static boolean isRemoteStop(@Nullable Request request) {
+        return request instanceof eu.chargetime.ocpp.model.core.RemoteStopTransactionRequest;
+    }
+
+    private static boolean isRemoteStart(@Nullable Request request) {
+        return request instanceof eu.chargetime.ocpp.model.core.RemoteStartTransactionRequest;
+    }
 }

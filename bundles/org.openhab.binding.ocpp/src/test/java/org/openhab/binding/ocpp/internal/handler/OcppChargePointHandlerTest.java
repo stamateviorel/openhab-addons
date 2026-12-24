@@ -31,6 +31,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.openhab.binding.ocpp.internal.transport.Ocpp16Events;
+import org.openhab.binding.ocpp.internal.transport.event.BootInfo;
 import org.openhab.binding.ocpp.internal.transport.event.OcppVersion;
 import org.openhab.binding.ocpp.internal.transport.event.TokenType;
 import org.openhab.binding.ocpp.internal.transport.event.TransactionEvent;
@@ -220,6 +221,17 @@ class OcppChargePointHandlerTest {
         // Readiness must NOT flip inside the boot handler; it flips asynchronously once the confirmation is sent.
         assertFalse(handler.isReady(), "not ready while the boot notification is still being handled");
         awaitReady();
+    }
+
+    @Test
+    void aBootNotificationTheChargerWasAskedForIsNoRebootToItsConnectors() {
+        handler.onConnected(UUID.randomUUID(), OcppVersion.V2_0_1);
+
+        handler.onBootNotification(new BootInfo("vendor", "model", null, null, false));
+        verify(connector1, never()).onChargerBooted();
+
+        handler.onBootNotification(new BootInfo("vendor", "model", null, null, true));
+        verify(connector1).onChargerBooted();
     }
 
     @Test

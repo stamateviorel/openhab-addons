@@ -92,6 +92,8 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     private final Map<Integer, PowerTally> powerTallies = new ConcurrentHashMap<>();
     // Only sessions measured by an item are listed; no entry means the charger's own register.
     private final Map<Integer, SessionMeter> meterSources = new ConcurrentHashMap<>();
+    // Transactions whose start carried no register; the first one an update brings stands in for it.
+    private final Set<Integer> awaitingRegister = ConcurrentHashMap.newKeySet();
     private volatile @Nullable ScheduledFuture<?> powerSampler;
     private final Gson gson = new Gson();
     private volatile @Nullable Storage<String> powerStore;
@@ -472,6 +474,9 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
                 forgetTransaction(superseded);
             }
             rememberTransaction(transactionId, chargePointId, connectorId, event.remoteId(), event.meterWh());
+            if (event.meterWh() == null) {
+                awaitingRegister.add(transactionId);
+            }
         }
         CpmsService service = cpms;
         if (service != null && chargePointId != null && connectorId != null) {
@@ -513,6 +518,16 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
             }
             // Its start was never seen; stored now, it can still be placed and stopped after a restart.
             rememberTransaction(event.transactionId(), chargePointId, connectorId, event.remoteId(), null);
+        }
+        Integer register = event.meterWh();
+        if (register != null) {
+            CpmsService service = cpms;
+            if (service != null) {
+                service.onTransactionRegister(event.transactionId(), register);
+            }
+            if (chargePointId != null && connectorId != null && awaitingRegister.remove(event.transactionId())) {
+                rememberTransaction(event.transactionId(), chargePointId, connectorId, event.remoteId(), register);
+            }
         }
         OcppChargePointHandler handler = resolve(session);
         if (handler != null) {
@@ -891,6 +906,7 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
      * stop arrives or the connector starts its next transaction.
      */
     public void releaseTransaction(int transactionId) {
+        awaitingRegister.remove(transactionId);
         TransactionStore store = transactionStore;
         if (store != null) {
             store.end(transactionId);

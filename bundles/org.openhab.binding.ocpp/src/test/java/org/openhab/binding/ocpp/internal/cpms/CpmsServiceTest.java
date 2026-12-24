@@ -353,4 +353,26 @@ class CpmsServiceTest {
         assertEquals(Boolean.TRUE, cpms.authorize("001122334455"));
         assertEquals(Boolean.FALSE, cpms.authorize("SOMEONE-ELSE"));
     }
+
+    @Test
+    void aSessionWhoseStartHadNoRegisterIsNotLoggedWithTheMetersLifetimeTotal() {
+        cpms.onTransactionStart(8, "CARD-A", "charger3", 1, null, 100L);
+        cpms.onTransactionStop(8, 1_239_000, 200L);
+
+        assertEquals(0.0, cpms.transactions().get(0).energyWh());
+    }
+
+    @Test
+    void onlyTheFirstRegisterStandsInForAMissingStart() {
+        cpms.onTransactionStart(8, "CARD-A", "charger3", 1, null, 100L);
+        cpms.onTransactionRegister(8, 1000);
+        cpms.onTransactionRegister(8, 1400);
+        cpms.onTransactionStop(8, 1600, 200L);
+        cpms.onTransactionStart(9, "CARD-A", "charger3", 1, 1600, 300L);
+        cpms.onTransactionRegister(9, 1700);
+        cpms.onTransactionStop(9, 1800, 400L);
+
+        assertEquals(600.0, cpms.transactions().get(0).energyWh());
+        assertEquals(200.0, cpms.transactions().get(1).energyWh());
+    }
 }

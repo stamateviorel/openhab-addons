@@ -28,6 +28,7 @@ import org.openhab.binding.ocpp.internal.transport.event.TokenType;
 
 import eu.chargetime.ocpp.v201.model.messages.BootNotificationRequest;
 import eu.chargetime.ocpp.v201.model.messages.StatusNotificationRequest;
+import eu.chargetime.ocpp.v201.model.types.BootReasonEnum;
 import eu.chargetime.ocpp.v201.model.types.ChargingStateEnum;
 import eu.chargetime.ocpp.v201.model.types.ChargingStation;
 import eu.chargetime.ocpp.v201.model.types.ConnectorStatusEnum;
@@ -53,11 +54,17 @@ public final class Ocpp201Events {
 
     public static BootInfo toBootInfo(BootNotificationRequest request) {
         ChargingStation station = request.getChargingStation();
+        boolean reboot = isReboot(request);
         if (station == null) {
-            return new BootInfo(null, null, null, null);
+            return new BootInfo(null, null, null, null, reboot);
         }
         return new BootInfo(station.getVendorName(), station.getModel(), station.getFirmwareVersion(),
-                station.getSerialNumber());
+                station.getSerialNumber(), reboot);
+    }
+
+    /** A triggered BootNotification only repeats the identity; its transactions go on. */
+    static boolean isReboot(BootNotificationRequest request) {
+        return request.getReason() != BootReasonEnum.Triggered;
     }
 
     /** The EVSE id is the connector id; the connector within an EVSE is ignored. */

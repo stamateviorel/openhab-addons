@@ -16,11 +16,12 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 
 /**
- * Charge point identity reported at boot, protocol-neutral.
+ * Charge point identity reported at boot, protocol-neutral. {@code reboot} is false when the charger was only asked to
+ * repeat it.
  *
  * @author Stamate Viorel - Initial contribution
  */
 @NonNullByDefault
 public record BootInfo(@Nullable String vendor, @Nullable String model, @Nullable String firmwareVersion,
-        @Nullable String serialNumber) {
+        @Nullable String serialNumber, boolean reboot) {
 }

@@ -15,6 +15,7 @@ package org.openhab.binding.ocpp.internal.transport;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -117,6 +118,7 @@ class Ocpp201InboundHandlerTest {
         assertEquals("model", captor.getValue().model());
         assertEquals("1.2.3", captor.getValue().firmwareVersion());
         assertEquals("SER1", captor.getValue().serialNumber());
+        assertTrue(captor.getValue().reboot());
     }
 
     @Test
@@ -448,6 +450,84 @@ class Ocpp201InboundHandlerTest {
     }
 
     @Test
+    void anEventWhoseSocketClosedWhileItWasReadIsTakenWhenItIsSentAgain() {
+        UUID replacement = UUID.randomUUID();
+        handler.bindSession(session, "charger");
+        handler.bindSession(replacement, "charger");
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+        when(listener.onTransactionEvent(eq(session), any())).thenAnswer(invocation -> {
+            handler.forget(session);
+            return false;
+        });
+
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Ended, "abc", 1));
+        handler.handleTransactionEventRequest(replacement, seq(TransactionEventEnum.Ended, "abc", 1));
+
+        verify(listener).onTransactionEvent(eq(replacement),
+                argThat(event -> event.kind() == TransactionEvent.Kind.ENDED));
+    }
+
+    @Test
+    void anEventFromAReplacedSocketDoesNotGiveAKnownTransactionANewId() {
+        UUID replacement = UUID.randomUUID();
+        handler.bindSession(session, "charger");
+        handler.bindSession(replacement, "charger");
+        when(listener.knownTransactionId(replacement, "abc")).thenReturn(7);
+        when(listener.nextTransactionId()).thenReturn(12);
+        when(listener.onTransactionEvent(eq(session), any())).thenReturn(false);
+
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Updated, "abc", 4));
+        handler.handleTransactionEventRequest(replacement, seq(TransactionEventEnum.Updated, "abc", 4));
+
+        verify(listener).onTransactionEvent(eq(replacement), argThat(event -> event.transactionId() == 7));
+    }
+
+    @Test
+    void aHeldStartOutlivesTheSocketThatShouldHavePlacedIt() {
+        UUID replacement = UUID.randomUUID();
+        handler.bindSession(session, "charger");
+        handler.bindSession(replacement, "charger");
+        TransactionEventRequest started = seq(TransactionEventEnum.Started, "abc", 0);
+        started.setEvse(null);
+        handler.handleTransactionEventRequest(session, started);
+        when(listener.onTransactionEvent(eq(session), any())).thenReturn(false);
+
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Updated, "abc", 1));
+        handler.handleTransactionEventRequest(replacement, seq(TransactionEventEnum.Updated, "abc", 1));
+
+        verify(listener).onTransactionEvent(eq(replacement),
+                argThat(event -> event.kind() == TransactionEvent.Kind.STARTED));
+    }
+
+    @Test
+    void aTokenPresentedBeforeTheEvseIsKnownGoesWithTheHeldStart() {
+        TransactionEventRequest started = seq(TransactionEventEnum.Started, "abc", 0);
+        started.setEvse(null);
+        started.setIdToken(null);
+        TransactionEventRequest authorized = seq(TransactionEventEnum.Updated, "abc", 1);
+        authorized.setEvse(null);
+        TransactionEventRequest placed = seq(TransactionEventEnum.Updated, "abc", 2);
+        placed.setIdToken(null);
+
+        handler.handleTransactionEventRequest(session, started);
+        handler.handleTransactionEventRequest(session, authorized);
+        handler.handleTransactionEventRequest(session, placed);
+
+        verify(listener).onTransactionEvent(eq(session),
+                argThat(event -> event.kind() == TransactionEvent.Kind.STARTED && "CARD1".equals(event.idToken())));
+    }
+
+    @Test
+    void aReplayedEventShowsTheChargerIsAlive() {
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+        verify(listener, never()).onHeartbeat(session);
+
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+
+        verify(listener).onHeartbeat(session);
+    }
+
+    @Test
     void aStartRefusedForWantOfAnIdIsAcceptedWhenItIsSentAgain() {
         when(listener.nextTransactionId()).thenReturn(0, 5);
 
@@ -466,6 +546,7 @@ class Ocpp201InboundHandlerTest {
         handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
 
         verify(listener).onTransactionEvent(any(), any());
+        verify(listener).onBootNotification(eq(session), argThat(boot -> !boot.reboot()));
     }
 
     @Test

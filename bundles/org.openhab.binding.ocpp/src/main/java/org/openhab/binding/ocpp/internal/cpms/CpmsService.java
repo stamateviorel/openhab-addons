@@ -135,8 +135,18 @@ public class CpmsService {
 
     public synchronized void onTransactionStart(int transactionId, @Nullable String idTag, String chargePointId,
             int connectorId, @Nullable Integer meterStart, long startEpoch) {
-        OpenTx open = new OpenTx(idTag, chargePointId, connectorId, meterStart == null ? 0 : meterStart, startEpoch);
+        OpenTx open = new OpenTx(idTag, chargePointId, connectorId, meterStart, startEpoch);
         storage.put(OPEN_PREFIX + transactionId, gson.toJson(open));
+    }
+
+    /** Takes the first register of a session whose start carried none; a later one is no start and is ignored. */
+    public synchronized void onTransactionRegister(int transactionId, int registerWh) {
+        String key = OPEN_PREFIX + transactionId;
+        OpenTx open = readOpenTx(key);
+        if (open != null && open.meterStart() == null) {
+            storage.put(key, gson.toJson(
+                    new OpenTx(open.idTag(), open.chargePointId(), open.connectorId(), registerWh, open.startEpoch())));
+        }
     }
 
     /** Adopts a later token into an ownerless session; on 1.6 the stopping tag need not be the starting one. */
@@ -170,8 +180,10 @@ public class CpmsService {
                     transactionId);
             return;
         }
-        // A meter-less charger sends no meterStop, so the session is logged with 0 energy.
-        double energy = meterStop == null ? 0 : Math.max(0, meterStop - open.meterStart());
+        // A meter-less charger sends no register, so the session is logged with 0 energy. A lone stop register is the
+        // meter's lifetime total, not the session's.
+        Integer meterStart = open.meterStart();
+        double energy = meterStart == null || meterStop == null ? 0 : Math.max(0, meterStop - meterStart);
         CpmsUser user = userForCard(idTag);
         log.add(new CpmsTransaction(idTag, user == null ? null : user.id(), open.chargePointId(), open.connectorId(),
                 open.startEpoch(), stopEpoch, energy));
@@ -320,7 +332,7 @@ public class CpmsService {
     public record Usage(CpmsUser user, double monthKwh, double yearKwh) {
     }
 
-    private record OpenTx(@Nullable String idTag, String chargePointId, int connectorId, int meterStart,
+    private record OpenTx(@Nullable String idTag, String chargePointId, int connectorId, @Nullable Integer meterStart,
             long startEpoch) {
     }
 }

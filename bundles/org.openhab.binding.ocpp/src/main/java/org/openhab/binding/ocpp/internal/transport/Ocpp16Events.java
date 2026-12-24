@@ -47,7 +47,7 @@ public final class Ocpp16Events {
 
     public static BootInfo toBootInfo(BootNotificationRequest request) {
         return new BootInfo(request.getChargePointVendor(), request.getChargePointModel(), request.getFirmwareVersion(),
-                request.getChargePointSerialNumber());
+                request.getChargePointSerialNumber(), true);
     }
 
     public static StatusInfo toStatusInfo(StatusNotificationRequest request) {

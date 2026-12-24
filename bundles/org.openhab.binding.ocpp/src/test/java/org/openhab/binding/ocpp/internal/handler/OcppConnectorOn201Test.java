@@ -19,9 +19,11 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 import static org.openhab.binding.ocpp.internal.OcppBindingConstants.*;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -344,6 +346,7 @@ class OcppConnectorOn201Test {
 
         bare(ConnectorStatus.PREPARING);
         assertEquals(OnOffType.ON, shown(CHANNEL_CABLE_CONNECTED));
+        assertEquals(OnOffType.ON, shown(CHANNEL_AVAILABILITY));
         verify(callback, never()).stateUpdated(eq(new ChannelUID(THING_UID, CHANNEL_CHARGING)), any());
     }
 
@@ -379,6 +382,112 @@ class OcppConnectorOn201Test {
         register(7, "1500");
 
         verify(callback, never()).stateUpdated(eq(new ChannelUID(THING_UID, CHANNEL_SESSION_ENERGY)), any());
+    }
+
+    @Test
+    void aPauseSentAfterABootReachesATransactionThatOutlivedIt() {
+        handler.initialize();
+        started(7, "t7", "CARD");
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        handler.onChargerBooted();
+        command(CHANNEL_PAUSE, OnOffType.ON);
+        assertProfile(ChargingProfilePurposeEnum.TxDefaultProfile, 0);
+
+        updated(7, "t7", null);
+
+        assertProfile(ChargingProfilePurposeEnum.TxProfile, 0);
+        clearInvocations(chargePoint);
+        updated(7, "t7", null);
+        verify(chargePoint, never()).send(any(SetChargingProfileRequest.class));
+    }
+
+    @Test
+    void aBootWithNothingSentSinceLeavesTheLimitAlone() {
+        handler.initialize();
+        started(7, "t7", "CARD");
+        handler.onChargerBooted();
+        clearInvocations(chargePoint);
+
+        updated(7, "t7", null);
+
+        verify(chargePoint, never()).send(any());
+    }
+
+    @Test
+    void aFaultDuringAChargeGivesWayToTheChargeAgain() {
+        handler.initialize();
+        started(7, "t7", "CARD");
+        state(ConnectorStatus.CHARGING);
+
+        bare(ConnectorStatus.UNAVAILABLE);
+        assertEquals(OnOffType.OFF, shown(CHANNEL_CHARGING));
+        bare(ConnectorStatus.FAULTED);
+        bare(ConnectorStatus.PREPARING);
+
+        assertEquals(new StringType("Charging"), shown(CHANNEL_STATUS));
+        assertEquals(OnOffType.ON, shown(CHANNEL_CHARGING));
+    }
+
+    @Test
+    void aFaultDoesNotCarryOneTransactionsStateIntoTheNext() {
+        handler.initialize();
+        started(7, "t7", "CARD");
+        state(ConnectorStatus.CHARGING);
+        bare(ConnectorStatus.FAULTED);
+
+        started(8, "t8", "CARD");
+        bare(ConnectorStatus.PREPARING);
+
+        assertEquals(new StringType("Preparing"), shown(CHANNEL_STATUS));
+    }
+
+    @Test
+    void aBootClearsAFault() {
+        handler.initialize();
+        bare(ConnectorStatus.FAULTED);
+
+        handler.onChargerBooted();
+        started(7, "t7", "CARD");
+        state(ConnectorStatus.CHARGING);
+
+        assertEquals(new StringType("Charging"), shown(CHANNEL_STATUS));
+    }
+
+    @Test
+    void aLateEndOfAReplacedTransactionSettlesItAndLeavesTheNewOneOpen() {
+        handler.initialize();
+        handler.onTransactionStarted(1, event(TransactionEvent.Kind.STARTED, 7, "t7", "CARD", 1000));
+        started(8, "t8", "CARD");
+
+        handler.onTransactionEnded(1, event(TransactionEvent.Kind.ENDED, 7, "t7", null, 1600));
+
+        assertEquals(new QuantityType<>(600, Units.WATT_HOUR), shown(CHANNEL_LAST_SESSION_ENERGY));
+        assertEquals(new DecimalType(8), shown(CHANNEL_TRANSACTION_ID));
+    }
+
+    @Test
+    void aStartIsRetriedWhileTheOpenTransactionHasNoCard() {
+        assertStartIsRetried(() -> started(7, "t7", null));
+    }
+
+    @Test
+    void aStartIsRetriedWhenTheOpenTransactionEndedInABoot() {
+        assertStartIsRetried(() -> {
+            started(7, "t7", "CARD");
+            handler.onChargerBooted();
+        });
+    }
+
+    private void assertStartIsRetried(Runnable before) {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("remoteStartRetries", new BigDecimal(1))));
+        when(chargePoint.send(any(RequestStartTransactionRequest.class)))
+                .thenReturn(CompletableFuture.failedFuture(new TimeoutException("no answer")));
+        handler.initialize();
+        before.run();
+
+        command(CHANNEL_CHARGING, OnOffType.ON);
+
+        verify(chargePoint, timeout(10000).times(2)).send(any(RequestStartTransactionRequest.class));
     }
 
     private void started(int id, String remoteId, @Nullable String token) {

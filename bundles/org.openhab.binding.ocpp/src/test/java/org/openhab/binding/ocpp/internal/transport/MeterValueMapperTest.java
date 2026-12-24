@@ -92,6 +92,13 @@ class MeterValueMapperTest {
     }
 
     @Test
+    void bothSpellingsOfHertzAreUnderstood() {
+        for (String unit : new String[] { "Hertz", "Hz" }) {
+            assertEquals(new QuantityType<>("50 Hz"), new MeterValueMapper().toState("50", unit));
+        }
+    }
+
+    @Test
     void reactiveAndApparentUnitsKeepTheirDimension() {
         assertEquals(Units.VAR_HOUR,
                 assertInstanceOf(QuantityType.class, new MeterValueMapper().toState("42", "varh")).getUnit());

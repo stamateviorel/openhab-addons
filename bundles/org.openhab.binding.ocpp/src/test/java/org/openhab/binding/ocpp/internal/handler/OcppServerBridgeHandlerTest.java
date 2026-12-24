@@ -654,6 +654,74 @@ class OcppServerBridgeHandlerTest {
     }
 
     @Test
+    void aSessionStartedWithoutARegisterIsMeasuredFromTheFirstOneAnUpdateBrings() {
+        handler.initialize();
+        UUID session = UUID.randomUUID();
+        handler.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.STARTED, 2, 77, "t1", "CARD",
+                TokenType.CARD, null, null, null));
+        for (int register : new int[] { 1_234_000, 1_236_000 }) {
+            handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 77, "t1", null,
+                    TokenType.UNKNOWN, register, null, null));
+        }
+        assertEquals(1_234_000, handler.meterStartOf(77, "charx"));
+
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.ENDED, 2, 77, "t1", null,
+                TokenType.UNKNOWN, 1_239_000, null, null));
+
+        assertEquals(5000.0, Objects.requireNonNull(handler.getCpms()).transactions().get(0).energyWh(), 1.0);
+    }
+
+    @Test
+    void aSessionStillWaitingForItsFirstRegisterIsMeasuredAcrossARestart() {
+        handler.initialize();
+        UUID session = UUID.randomUUID();
+        handler.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.STARTED, 2, 77, "t1", "CARD",
+                TokenType.CARD, null, null, null));
+
+        TestableBridgeHandler restarted = new TestableBridgeHandler(thing, storageService, transport);
+        restarted.setCallback(callback);
+        restarted.initialize();
+        restarted.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+        restarted.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 77, "t1", null,
+                TokenType.UNKNOWN, 1_234_000, null, null));
+        restarted.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.ENDED, 2, 77, "t1", null,
+                TokenType.UNKNOWN, 1_239_000, null, null));
+
+        assertEquals(5000.0, Objects.requireNonNull(restarted.getCpms()).transactions().get(0).energyWh(), 1.0);
+    }
+
+    @Test
+    void aTransactionJoinedHalfwayIsNotMeasuredFromTheReadingItWasJoinedAt() {
+        handler.initialize();
+        UUID session = UUID.randomUUID();
+        handler.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+
+        for (int register : new int[] { 1000, 2000 }) {
+            handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 77, "t1", null,
+                    TokenType.UNKNOWN, register, null, null));
+        }
+
+        assertNull(handler.meterStartOf(77, "charx"));
+    }
+
+    @Test
+    void aLateUpdateOfAnOlderTransactionDoesNotReplaceTheOpenOne() {
+        handler.initialize();
+        UUID session = UUID.randomUUID();
+        handler.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.STARTED, 2, 78, "t2", "CARD",
+                TokenType.CARD, null, null, null));
+
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 77, "t1", null,
+                TokenType.UNKNOWN, 1000, null, null));
+
+        assertEquals(2, handler.transactionConnector(78, "charx"));
+        assertNull(handler.transactionConnector(77, "charx"));
+    }
+
+    @Test
     void aTransactionDroppedAfterItsStopDoesNotLogTheSessionTwice() {
         handler.initialize();
         UUID session = UUID.randomUUID();

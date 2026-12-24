@@ -82,7 +82,6 @@ import eu.chargetime.ocpp.v201.model.messages.StatusNotificationResponse;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventRequest;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventResponse;
 import eu.chargetime.ocpp.v201.model.types.AuthorizationStatusEnum;
-import eu.chargetime.ocpp.v201.model.types.BootReasonEnum;
 import eu.chargetime.ocpp.v201.model.types.DataTransferStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.EVSE;
 import eu.chargetime.ocpp.v201.model.types.GenericStatusEnum;
@@ -134,8 +133,8 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     @NonNullByDefault({})
     public BootNotificationResponse handleBootNotificationRequest(UUID sessionIndex, BootNotificationRequest request) {
         logger.debug("BootNotification (2.0.1) from session {}: reason={}", sessionIndex, request.getReason());
-        // A reboot ends every transaction the charger had open; a triggered BootNotification is no reboot.
-        if (request.getReason() != BootReasonEnum.Triggered) {
+        // A reboot ends every transaction the charger had open.
+        if (Ocpp201Events.isReboot(request)) {
             forgetTransactions(sessionIndex);
         }
         deliver("BootNotification", sessionIndex,
@@ -366,6 +365,9 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     @Override
     @NonNullByDefault({})
     public TransactionEventResponse handleTransactionEventRequest(UUID sessionIndex, TransactionEventRequest request) {
+        // Taken once: a socket replaced while this is read loses its binding, and what is recorded here must be found
+        // again under the same charger.
+        String station = identity(sessionIndex);
         Transaction info = request.getTransactionInfo();
         String remoteId = info == null ? null : info.getTransactionId();
         String idToken = presentedToken(request.getIdToken());
@@ -383,23 +385,24 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             alive(sessionIndex);
             return refused();
         }
-        if (remoteId != null && isReplay(sessionIndex, remoteId, request.getSeqNo())) {
+        if (remoteId != null && isReplay(station, remoteId, request.getSeqNo())) {
             logger.debug("TransactionEvent {} for {} seq {} already seen (offline={}); not counted again", kind,
                     remoteId, request.getSeqNo(), request.getOffline());
             alive(sessionIndex);
             return authorizationOf(idToken, authorized);
         }
-        int transactionId = idFor(sessionIndex, remoteId);
+        boolean named = remoteId != null && !transactionIds.containsKey(key(station, remoteId));
+        int transactionId = idFor(sessionIndex, station, remoteId);
         if (transactionId <= 0) {
             logger.warn("TransactionEvent {} from session {} tx {} refused: no transaction id available", kind,
                     sessionIndex, remoteId);
-            retractSeqNo(sessionIndex, remoteId, request.getSeqNo());
+            retractSeqNo(station, remoteId, request.getSeqNo());
             return refused();
         }
         logger.debug("TransactionEvent {} from session {} tx {} -> id {} ({})", kind, sessionIndex, remoteId,
                 transactionId, authorized ? "accepted" : "invalid");
 
-        Integer connectorId = connectorOf(sessionIndex, request.getEvse(), remoteId, transactionId);
+        Integer connectorId = connectorOf(sessionIndex, station, request.getEvse(), remoteId, transactionId);
         ConnectorStatus chargingState = info == null ? null : Ocpp201Events.toConnectorStatus(info.getChargingState());
         List<MeterSample.Block> blocks = Ocpp201Events.toMeterSample(0, request.getMeterValue()).blocks();
         Integer meterWh = meterWhOf(blocks);
@@ -408,14 +411,18 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         TransactionEvent event = new TransactionEvent(kind, connectorId, transactionId, remoteId,
                 authorized ? idToken : null, Ocpp201Events.toTokenType(typeOf(request.getIdToken())), meterWh,
                 request.getTimestamp(), reason);
-        if (connectorId == null && remoteId != null && holdUnplaced(key(sessionIndex, remoteId), event)) {
+        if (connectorId == null && remoteId != null && holdUnplaced(key(station, remoteId), event)) {
             alive(sessionIndex);
             return authorizationOf(idToken, authorized);
         }
-        if (!deliverTransaction(sessionIndex, event)) {
+        if (!deliverTransaction(sessionIndex, station, event)) {
             // The socket was replaced while this was read. The station gets no answer on it and sends the event
             // again on the new one, where it must not pass for a replay.
-            retractSeqNo(sessionIndex, remoteId, request.getSeqNo());
+            retractSeqNo(station, remoteId, request.getSeqNo());
+            if (named && remoteId != null) {
+                // Nor may the id stick: on a replaced socket the one this transaction already has is not found.
+                transactionIds.remove(key(station, remoteId));
+            }
             return authorizationOf(idToken, authorized);
         }
         if (connectorId != null) {
@@ -428,8 +435,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
                 deliver("TransactionEvent[MeterValues]", sessionIndex,
                         () -> listener.onMeterValues(sessionIndex, sample));
             }
-            ConnectorStatus status = liveState(remoteId == null ? null : key(sessionIndex, remoteId), live,
-                    chargingState);
+            ConnectorStatus status = liveState(remoteId == null ? null : key(station, remoteId), live, chargingState);
             if (kind == TransactionEvent.Kind.ENDED) {
                 // The connector stays Occupied, so no StatusNotification follows to say the charge is over.
                 status = live && chargingState == ConnectorStatus.PREPARING ? chargingState : ConnectorStatus.FINISHING;
@@ -441,12 +447,12 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             }
         }
         if (kind == TransactionEvent.Kind.ENDED && remoteId != null) {
-            String key = key(sessionIndex, remoteId);
+            String key = key(station, remoteId);
             transactionIds.remove(key);
             transactionConnectors.remove(key);
             unplacedStarts.remove(key);
             offlineStates.remove(key);
-            Map<String, Integer> seen = seqNosOf(sessionIndex);
+            Map<String, Integer> seen = seqNosOf(station);
             synchronized (seen) {
                 seen.put(remoteId, TRANSACTION_ENDED);
             }
@@ -487,10 +493,10 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     }
 
     /** @return false if the listener no longer knows the session, so the event was not taken */
-    private boolean deliverTransaction(UUID session, TransactionEvent event) {
+    private boolean deliverTransaction(UUID session, String station, TransactionEvent event) {
         String remoteId = event.remoteId();
         Integer connectorId = event.connectorId();
-        String key = remoteId == null ? null : key(session, remoteId);
+        String key = remoteId == null ? null : key(station, remoteId);
         TransactionEvent held = key == null || connectorId == null ? null : unplacedStarts.remove(key);
         if (key != null && held != null && event.kind() != TransactionEvent.Kind.STARTED) {
             boolean named = held.idToken() != null;
@@ -533,11 +539,11 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
      * so the watermark has to outlive the transaction that it guards. Only a reboot clears it: a station
      * that restarted may legitimately hand out a transaction id it has used before.
      */
-    private boolean isReplay(UUID session, String remoteId, @Nullable Integer seqNo) {
+    private boolean isReplay(String station, String remoteId, @Nullable Integer seqNo) {
         if (seqNo == null) {
             return false;
         }
-        Map<String, Integer> seen = seqNosOf(session);
+        Map<String, Integer> seen = seqNosOf(station);
         // Handler bodies run concurrently, so the read and the write must share the map's lock.
         synchronized (seen) {
             Integer previous = seen.get(remoteId);
@@ -550,11 +556,11 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     }
 
     /** Takes back what isReplay recorded for an event that was not processed after all. */
-    private void retractSeqNo(UUID session, @Nullable String remoteId, @Nullable Integer seqNo) {
+    private void retractSeqNo(String station, @Nullable String remoteId, @Nullable Integer seqNo) {
         if (remoteId == null || seqNo == null) {
             return;
         }
-        Map<String, Integer> seen = seqNosOf(session);
+        Map<String, Integer> seen = seqNosOf(station);
         synchronized (seen) {
             if (seqNo.equals(seen.get(remoteId))) {
                 seen.put(remoteId, seqNo - 1);
@@ -562,22 +568,21 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         }
     }
 
-    private Map<String, Integer> seqNosOf(UUID session) {
-        String identity = identity(session);
-        Map<String, Integer> seen = lastSeqNo.get(identity);
+    private Map<String, Integer> seqNosOf(String station) {
+        Map<String, Integer> seen = lastSeqNo.get(station);
         if (seen == null) {
             Map<String, Integer> created = new BoundedMap<>(REMEMBERED_TRANSACTIONS);
-            Map<String, Integer> raced = lastSeqNo.putIfAbsent(identity, created);
+            Map<String, Integer> raced = lastSeqNo.putIfAbsent(station, created);
             seen = raced != null ? raced : created;
         }
         return seen;
     }
 
-    private int idFor(UUID session, @Nullable String remoteId) {
+    private int idFor(UUID session, String station, @Nullable String remoteId) {
         if (remoteId == null) {
             return listener.nextTransactionId();
         }
-        String key = key(session, remoteId);
+        String key = key(station, remoteId);
         Integer cached = transactionIds.get(key);
         if (cached != null) {
             return cached;
@@ -591,24 +596,24 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         return raced != null ? raced : id;
     }
 
-    private @Nullable Integer connectorOf(UUID session, @Nullable EVSE evse, @Nullable String remoteId,
+    private @Nullable Integer connectorOf(UUID session, String station, @Nullable EVSE evse, @Nullable String remoteId,
             int transactionId) {
         if (evse != null) {
             if (remoteId != null) {
                 Integer evseId = evse.getId();
                 if (evseId != null) {
-                    transactionConnectors.put(key(session, remoteId), evseId);
+                    transactionConnectors.put(key(station, remoteId), evseId);
                 }
             }
             return evse.getId();
         }
-        Integer remembered = remoteId == null ? null : transactionConnectors.get(key(session, remoteId));
+        Integer remembered = remoteId == null ? null : transactionConnectors.get(key(station, remoteId));
         return remembered != null ? remembered : listener.knownConnector(session, transactionId);
     }
 
     /** A 2.0.1 transaction id is chosen by the station, so two chargers can pick the same one. */
-    private String key(UUID session, String remoteId) {
-        return identity(session) + "/" + remoteId;
+    private static String key(String station, String remoteId) {
+        return station + "/" + remoteId;
     }
 
     private static @Nullable Integer meterWhOf(List<MeterSample.Block> blocks) {
