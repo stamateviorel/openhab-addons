@@ -680,6 +680,15 @@ class OcppConnectorHandlerTest {
     }
 
     @Test
+    void aLimitThatRoundsToZeroIsRememberedAsAStop() {
+        attachReadyChargePoint();
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(0.04));
+
+        verify(thing).setProperty(PROPERTY_PERSISTED_STOP, "true");
+    }
+
+    @Test
     void aPauseDuringATransactionStillHoldsForTheNextOne() {
         OcppChargePointHandler chargePoint = attachReadyChargePoint();
         startTransaction(7);

@@ -51,7 +51,8 @@ public interface OcppServerListener {
     /** 2.0.1 reports capabilities asynchronously via NotifyReport, not in a confirmation. */
     void onCapabilities(UUID session, java.util.Map<String, String> configurationKeys);
 
-    void onTransactionEvent(UUID session, TransactionEvent event);
+    /** @return whether the event was taken; false when {@code session} is no longer a charger's current one */
+    boolean onTransactionEvent(UUID session, TransactionEvent event);
 
     void onAuthorize(UUID session, @Nullable String idToken, TokenType type);
 

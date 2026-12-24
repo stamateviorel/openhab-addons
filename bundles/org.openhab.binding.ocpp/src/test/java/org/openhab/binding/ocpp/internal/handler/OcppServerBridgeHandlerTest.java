@@ -335,6 +335,40 @@ class OcppServerBridgeHandlerTest {
     }
 
     @Test
+    void aTransactionFirstSeenInAnUpdateIsStoredToo() {
+        handler.initialize();
+        verify(callback, timeout(2000)).statusUpdated(any(),
+                argThat(status -> status.getStatus() == ThingStatus.ONLINE));
+        UUID session = UUID.randomUUID();
+        handler.onSessionOpened(session, "charx", null, OcppVersion.V2_0_1);
+
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 77, "t1", null,
+                TokenType.UNKNOWN, null, null, null));
+
+        assertEquals(Integer.valueOf(77), handler.knownTransactionId(session, "t1"));
+        assertEquals(Integer.valueOf(2), handler.knownConnector(session, 77));
+
+        handler.onTransactionEvent(session, new TransactionEvent(TransactionEvent.Kind.UPDATED, 2, 78, "t2", null,
+                TokenType.UNKNOWN, null, null, null));
+
+        assertEquals(Integer.valueOf(78), handler.openTransactionFor("charx", 2));
+    }
+
+    @Test
+    void anEventOnAReplacedSessionIsReportedAsNotTaken() {
+        handler.initialize();
+        UUID old = UUID.randomUUID();
+        UUID current = UUID.randomUUID();
+        handler.onSessionOpened(old, "charx", null, OcppVersion.V2_0_1);
+        handler.onSessionOpened(current, "charx", null, OcppVersion.V2_0_1);
+        TransactionEvent ended = new TransactionEvent(TransactionEvent.Kind.ENDED, 2, 77, "t1", null, TokenType.UNKNOWN,
+                null, null, null);
+
+        assertFalse(handler.onTransactionEvent(old, ended));
+        assertTrue(handler.onTransactionEvent(current, ended));
+    }
+
+    @Test
     void aTransactionAcceptedBeforeItsHandlerExistsIsStillPersisted() {
         handler.initialize();
         verify(callback, timeout(2000)).statusUpdated(any(),

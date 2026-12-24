@@ -146,6 +146,11 @@ public class Ocpp16Commands implements OcppCommands {
     }
 
     @Override
+    public boolean supportsChargePointMax() {
+        return true;
+    }
+
+    @Override
     public Request clearChargingProfile(int connectorId, boolean chargePointMax) {
         return ChargingProfileBuilder.clearLimit(connectorId, chargePointMax);
     }

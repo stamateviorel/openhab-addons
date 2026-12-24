@@ -36,6 +36,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.ocpp.internal.config.OcppConnectorConfiguration;
 import org.openhab.binding.ocpp.internal.transport.ChargerCapabilities;
+import org.openhab.binding.ocpp.internal.transport.ChargingProfileBuilder;
 import org.openhab.binding.ocpp.internal.transport.MeterValueMapper;
 import org.openhab.binding.ocpp.internal.transport.Ocpp16Commands;
 import org.openhab.binding.ocpp.internal.transport.OcppCommands;
@@ -163,12 +164,17 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private volatile String externalMeterType = "energy-kwh";
 
     private volatile @Nullable OcppChargePointHandler chargePoint;
-    private volatile @Nullable Integer transactionId;
-    // 2.0.1 stops a transaction by the id the charger chose, so it is kept alongside the numeric one.
-    private volatile @Nullable String remoteTransactionId;
-    private volatile @Nullable Integer meterStart;
+    // One record, so a limit or a stop sent while it changes never pairs one transaction's id with another's.
+    private volatile @Nullable OpenTransaction transaction;
     // A charger may report Available before it sends the stop, which still has to settle the session it ends.
     private volatile @Nullable ForgottenTransaction forgotten;
+    // The last plain 2.0.1 connector status. A transaction event refines Occupied, it does not lift a fault.
+    private @Nullable ConnectorStatus bareStatus;
+    // What a transaction event said meanwhile, shown once the fault is gone. Both guarded by published.
+    private @Nullable ConnectorStatus heldStatus;
+    // The charger rebooted under the open transaction, which on 2.0.1 ends it even if its end never arrives.
+    private volatile boolean rebooted;
+    private volatile boolean capUnsupportedLogged;
     // NaN is no limit, which leaves the charger at its own maximum; 0 is a limit that stops the charge.
     private volatile double currentLimitAmps = Double.NaN;
     private volatile double powerLimitWatts = Double.NaN;
@@ -220,6 +226,15 @@ public class OcppConnectorHandler extends BaseThingHandler {
     // A start answered after a stop, or after a newer start, must not schedule another attempt.
     private final AtomicInteger remoteStartRun = new AtomicInteger();
     private volatile @Nullable CompletableFuture<eu.chargetime.ocpp.model.Confirmation> pendingPoll;
+
+    /**
+     * {@code remoteId} is the charger's own name for it, which 2.0.1 stops it by. {@code authorized} is false while a
+     * cable-first 2.0.1 transaction waits for a token, {@code awaitsRegister} is true while one whose start carried no
+     * energy register waits for its first reading.
+     */
+    private record OpenTransaction(int id, @Nullable String remoteId, @Nullable Integer meterStart, boolean authorized,
+            boolean awaitsRegister) {
+    }
 
     /** Everything a profile goes out with is taken under the lock, so a re-initialise cannot redirect it. */
     private record ProfileClaim(long lifecycle, long generation, int connectorId, @Nullable Integer transactionId,
@@ -288,10 +303,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 storedDefault = null;
                 // Nor does a transaction of the old connectorId stay open here to be the one a stop or a TxProfile
                 // names; the store says which one this connector has.
-                hadTransaction = transactionId != null;
-                transactionId = null;
-                remoteTransactionId = null;
-                meterStart = null;
+                hadTransaction = transaction != null;
+                transaction = null;
+                bareStatus = null;
+                heldStatus = null;
+                rebooted = false;
+                capUnsupportedLogged = false;
                 forgotten = null;
                 closedTransaction = null;
                 limitHeldByTxProfile = false;
@@ -353,13 +370,11 @@ public class OcppConnectorHandler extends BaseThingHandler {
         boolean recovered = inRun(run, () -> {
             // A start routed here since registerConnector is newer than what the store held when it was read, and
             // a stop routed meanwhile closed what it held.
-            if (transactionId != null || open.equals(closedTransaction)) {
+            if (transaction != null || open.equals(closedTransaction)) {
                 return false;
             }
-            transactionId = open;
-            remoteTransactionId = remoteId;
+            transaction = new OpenTransaction(open, remoteId, start, true, false);
             if (start != null) {
-                meterStart = start;
                 publish(run, CHANNEL_METER_START, new QuantityType<>(start, Units.WATT_HOUR));
             }
             publish(run, CHANNEL_TRANSACTION_ID, new DecimalType(open));
@@ -374,7 +389,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private void forgetTransactionChannel(long run, boolean hadTransaction) {
         if (hadTransaction) {
             inRun(run, () -> {
-                if (transactionId == null) {
+                if (transaction == null) {
                     publish(run, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
                 }
                 return true;
@@ -690,6 +705,25 @@ public class OcppConnectorHandler extends BaseThingHandler {
         compositeReadFailures.set(0);
         storedDefault = null;
         rememberedStopUnchecked = true;
+        long run;
+        boolean resend = false;
+        synchronized (published) {
+            run = lifecycle;
+            bareStatus = null;
+            heldStatus = null;
+            if (transaction != null && commands().rebootEndsTransactions()) {
+                rebooted = true;
+                if (limitHeldByTxProfile) {
+                    limitHeldByTxProfile = false;
+                    limitDeferred = true;
+                    // A charger that booted on a session already in use raises no further ready event.
+                    resend = isReadyToSend();
+                }
+            }
+        }
+        if (resend) {
+            applyLimit(run);
+        }
     }
 
     /** A limit released before the charger reported its units may have gone out in one it rejects. */
@@ -715,7 +749,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             }
             boolean due = limitDeferred;
             limitDeferred = false;
-            if (startLimit >= 0 && transactionId == null && !paused && Double.isNaN(currentLimitAmps)
+            if (startLimit >= 0 && transaction == null && !paused && Double.isNaN(currentLimitAmps)
                     && Double.isNaN(powerLimitWatts)) {
                 // Nothing of this run's own yet, so the charger starts out where every charge is meant to.
                 restartAtStartLimit();
@@ -748,7 +782,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             rememberedStopUnchecked = false;
             target = connectorId;
             // This run has an intent of its own, and sending it already overwrote whatever was there.
-            if (!chargePointMax && (paused || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts))) {
+            if (!sendsCap() && (paused || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts))) {
                 return;
             }
         }
@@ -763,7 +797,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                         if (run != lifecycle) {
                             return;
                         }
-                        if (released && !chargePointMax) {
+                        if (released && !sendsCap()) {
                             storedDefault = null;
                             // Items restored from persistence may still say paused; a rule that only writes on
                             // change would then never send the pause it still wants.
@@ -801,6 +835,19 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private OcppCommands commands() {
         OcppChargePointHandler cp = chargePoint;
         return cp == null ? FALLBACK_COMMANDS : cp.commands();
+    }
+
+    /** The cap mode is 1.6 only: a 2.0.1 charger gets the ordinary profiles, which also stop a charge. */
+    private boolean sendsCap() {
+        if (!chargePointMax || commands().supportsChargePointMax()) {
+            return chargePointMax;
+        }
+        if (!capUnsupportedLogged) {
+            capUnsupportedLogged = true;
+            logger.info("Connector {}: profilePurpose ChargePointMaxProfile applies to OCPP 1.6 only; this charger is "
+                    + "on 2.0.1 and gets its limit as auto sends it", connectorId);
+        }
+        return false;
     }
 
     private boolean isReadyToSend() {
@@ -891,13 +938,18 @@ public class OcppConnectorHandler extends BaseThingHandler {
             wireUnit = ChargingRateUnitType.A;
             wireValue = amps;
         }
+        // Rounded here too, so a limit that goes out as 0 also counts as a stop.
+        wireValue = ChargingProfileBuilder.wireLimit(wireValue);
         lastWireUnit = !paused && Double.isNaN(wireValue) ? null : wireUnit;
-        if (transactionId != null && !forceTxDefaultProfile && !chargePointMax) {
+        boolean cap = sendsCap();
+        // A TxProfile that names a transaction the reboot ended is refused, so it goes out as the default.
+        OpenTransaction open = rebooted ? null : transaction;
+        if (open != null && !forceTxDefaultProfile && !cap) {
             limitHeldByTxProfile = true;
         }
-        return new ProfileClaim(lifecycle, profileGeneration, connectorId, transactionId, remoteTransactionId,
-                forceTxDefaultProfile, chargePointMax, wireUnit, wireValue, currentLimitAmps, watts, powerSourced,
-                numberPhases, paused);
+        return new ProfileClaim(lifecycle, profileGeneration, connectorId, open == null ? null : open.id(),
+                open == null ? null : open.remoteId(), forceTxDefaultProfile, cap, wireUnit, wireValue,
+                currentLimitAmps, watts, powerSourced, numberPhases, paused);
     }
 
     private boolean claimPublication(ProfileClaim claim) {
@@ -1349,28 +1401,32 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     return true;
                 });
             }
-            if (ex == null || remaining <= 0 || run != remoteStartRun.get() || transactionId != null
-                    || !isReadyToSend()) {
+            if (ex == null || remaining <= 0 || run != remoteStartRun.get() || startTaken() || !isReadyToSend()) {
                 return;
             }
             logger.debug("RemoteStart on connector {} did not answer; retrying ({} attempt(s) left)", connector,
                     remaining);
             remoteStartRetryTask = scheduler.schedule(() -> {
-                if (run == remoteStartRun.get() && transactionId == null && isReadyToSend()) {
+                if (run == remoteStartRun.get() && !startTaken() && isReadyToSend()) {
                     attemptRemoteStart(run, connector, remaining - 1, tag);
                 }
             }, REMOTE_START_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
         });
     }
 
+    private boolean startTaken() {
+        OpenTransaction open = transaction;
+        return open != null && open.authorized() && !rebooted;
+    }
+
     private void remoteStop() {
         abandonRemoteStart();
-        Integer transaction = transactionId;
-        if (transaction == null) {
+        OpenTransaction open = transaction;
+        if (open == null) {
             logger.debug("No active transaction to stop on connector {}", connectorId);
             return;
         }
-        dispatchIfReady(commands().remoteStop(transaction, remoteTransactionId), "RemoteStop");
+        dispatchIfReady(commands().remoteStop(open.id(), open.remoteId()), "RemoteStop");
     }
 
     private void changeAvailability(boolean operative) {
@@ -1450,13 +1506,22 @@ public class OcppConnectorHandler extends BaseThingHandler {
         if (cp == null) {
             return;
         }
-        eu.chargetime.ocpp.model.Request request = cp.commands().triggerStatusNotification(connectorId);
+        OcppCommands commands = cp.commands();
+        trigger(cp, commands.triggerStatusNotification(connectorId), "StatusNotification", bypassReadiness);
+        eu.chargetime.ocpp.model.Request event = transaction == null ? null
+                : commands.triggerTransactionEvent(connectorId);
+        if (event != null) {
+            trigger(cp, event, "TransactionEvent", bypassReadiness);
+        }
+    }
+
+    private void trigger(OcppChargePointHandler cp, eu.chargetime.ocpp.model.Request request, String what,
+            boolean bypassReadiness) {
         CompletionStage<eu.chargetime.ocpp.model.Confirmation> result = bypassReadiness ? cp.sendNow(request)
                 : cp.send(request);
         result.whenComplete((confirmation, ex) -> {
             if (ex != null) {
-                logger.debug("TriggerMessage[StatusNotification] on connector {} failed: {}", connectorId,
-                        ex.toString());
+                logger.debug("TriggerMessage[{}] on connector {} failed: {}", what, connectorId, ex.toString());
             }
         });
     }
@@ -1543,9 +1608,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     private boolean applyStatus(long started, StatusInfo info) {
-        ConnectorStatus status = info.status();
-        // A bare 2.0.1 Occupied says only that a vehicle is present; the open transaction's events say more.
-        if (status == null || info.bare() && status == ConnectorStatus.PREPARING && transactionId != null) {
+        ConnectorStatus status = info.bare() ? refineBareStatus(started, info.status())
+                : admitTransactionStatus(started, info.status());
+        if (status == null) {
             return false;
         }
         publish(started, CHANNEL_STATUS, new StringType(status.label()));
@@ -1558,9 +1623,65 @@ public class OcppConnectorHandler extends BaseThingHandler {
         if (status != ConnectorStatus.FAULTED) {
             publish(started, CHANNEL_CHARGING, OnOffType.from(CHARGING_ACTIVE.contains(status)));
         }
-        boolean resend = status == ConnectorStatus.AVAILABLE && forgetOpenTransaction(started);
+        // On 2.0.1 a transaction can outlast the cable, or open before it is plugged in, so there only its end closes
+        // it.
+        boolean resend = status == ConnectorStatus.AVAILABLE && !info.bare() && forgetOpenTransaction(started);
         armStuckWatchdog(started, status);
         return resend;
+    }
+
+    /**
+     * A bare 2.0.1 Occupied says only that a vehicle is present; the open transaction's events say more. Called under
+     * the cache lock for a current run.
+     *
+     * @return the status to show, or null to leave the one shown
+     */
+    private @Nullable ConnectorStatus refineBareStatus(long started, @Nullable ConnectorStatus status) {
+        if (status == null) {
+            return null;
+        }
+        boolean wasOut = isOutOfOrder(bareStatus);
+        ConnectorStatus held = heldStatus;
+        bareStatus = status;
+        if (!isOutOfOrder(status)) {
+            heldStatus = null;
+        }
+        if (status != ConnectorStatus.PREPARING || transaction == null || rebooted) {
+            return status;
+        }
+        if (wasOut) {
+            return held != null ? held : status;
+        }
+        State shown = published.get(CHANNEL_STATUS);
+        if (shown != null && ConnectorStatus.AVAILABLE.label().equals(shown.toString())) {
+            // The next car, or this one back, under a transaction whose end may never have arrived.
+            return status;
+        }
+        if (shown == null) {
+            // Recovered after a restart: the charging state is on its way, that a car is there is known now.
+            publish(started, CHANNEL_CABLE_CONNECTED, OnOffType.ON);
+            publish(started, CHANNEL_AVAILABILITY, OnOffType.ON);
+        }
+        return null;
+    }
+
+    /** Also every 1.6 status, which passes unchanged: only 2.0.1 sets a bare status. Called under the cache lock. */
+    private @Nullable ConnectorStatus admitTransactionStatus(long started, @Nullable ConnectorStatus status) {
+        if (isOutOfOrder(bareStatus)) {
+            heldStatus = status;
+            if (status != null) {
+                publish(started, CHANNEL_CHARGING, OnOffType.from(CHARGING_ACTIVE.contains(status)));
+            }
+            return null;
+        }
+        // The cable was out before the transaction ended.
+        return status == ConnectorStatus.FINISHING && bareStatus == ConnectorStatus.AVAILABLE
+                ? ConnectorStatus.AVAILABLE
+                : status;
+    }
+
+    private static boolean isOutOfOrder(@Nullable ConnectorStatus status) {
+        return status == ConnectorStatus.FAULTED || status == ConnectorStatus.UNAVAILABLE;
     }
 
     /** Applied under the run serving {@code connectorId} when it arrives, or dropped if none does. */
@@ -1579,7 +1700,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
         states.forEach((channelId, state) -> publish(started, channelId, state));
         Integer reported = sample.transactionId();
         // A charger replays its offline buffer after reconnecting, so a sample may belong to an earlier session.
-        if (reported == null || reported.equals(transactionId)) {
+        OpenTransaction open = transaction;
+        if (reported == null || open != null && reported == open.id()) {
             publishSessionEnergy(started, states.get(CHANNEL_ENERGY_ACTIVE_IMPORT));
         }
         List<MeterSample.Block> blocks = sample.blocks();
@@ -1636,16 +1758,32 @@ public class OcppConnectorHandler extends BaseThingHandler {
     public void onTransactionStarted(int connectorId, TransactionEvent event) {
         int transactionId = event.transactionId();
         Integer meterStart = event.meterWh();
+        long superseding;
+        boolean resend;
+        synchronized (published) {
+            superseding = runServing(connectorId);
+            if (superseding == NOT_SERVING) {
+                return;
+            }
+            resend = closeSuperseded(transactionId);
+        }
+        if (resend) {
+            // Before the new transaction is known here, so it goes out as the default: the charger may refuse a
+            // TxProfile for a transaction whose start has not been answered yet.
+            applyLimit(superseding);
+        }
         synchronized (published) {
             long started = runServing(connectorId);
             if (started == NOT_SERVING) {
                 return;
             }
-            abandonRemoteStart();
-            pendingStartTag = null;
-            this.transactionId = transactionId;
-            this.remoteTransactionId = event.remoteId();
-            this.meterStart = meterStart;
+            boolean authorized = event.idToken() != null;
+            if (authorized) {
+                startTokenUsed();
+            }
+            rebooted = false;
+            transaction = new OpenTransaction(transactionId, event.remoteId(), meterStart, authorized,
+                    meterStart == null);
             publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(transactionId));
             String idTag = event.idToken();
             if (idTag != null) {
@@ -1663,10 +1801,31 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
+    /**
+     * The charger opened another transaction without ending this one. Called under the cache lock for a current run.
+     */
+    private boolean closeSuperseded(int startedId) {
+        OpenTransaction open = transaction;
+        if (open == null || open.id() == startedId) {
+            return false;
+        }
+        forgotten = new ForgottenTransaction(open.id(), open.meterStart());
+        transaction = null;
+        return carryLimitPastTransaction();
+    }
+
+    /** A cable-first 2.0.1 transaction has not used the chosen tag until one of its events carries a token. */
+    private void startTokenUsed() {
+        abandonRemoteStart();
+        pendingStartTag = null;
+    }
+
     public void onTransactionUpdated(int connectorId, TransactionEvent event) {
         String remoteId = event.remoteId();
+        long started;
+        boolean resend = false;
         synchronized (published) {
-            long started = runServing(connectorId);
+            started = runServing(connectorId);
             if (started == NOT_SERVING) {
                 return;
             }
@@ -1675,23 +1834,39 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 // An update queued behind the Available that ended it must not reopen the transaction.
                 remoteId = null;
             }
-            if (remoteId != null) {
-                Integer known = transactionId;
-                if (known == null || known != event.transactionId()) {
-                    transactionId = event.transactionId();
-                    publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
-                }
-                remoteTransactionId = remoteId;
-            }
             String idTag = event.idToken();
+            if (remoteId != null) {
+                rebooted = false;
+                resend = closeSuperseded(event.transactionId());
+                OpenTransaction known = transaction;
+                if (known == null) {
+                    transaction = new OpenTransaction(event.transactionId(), remoteId, null, true, false);
+                    publish(started, CHANNEL_TRANSACTION_ID, new DecimalType(event.transactionId()));
+                } else {
+                    if (idTag != null && !known.authorized()) {
+                        startTokenUsed();
+                    }
+                    Integer register = known.awaitsRegister() ? event.meterWh() : null;
+                    if (register != null) {
+                        publish(started, CHANNEL_METER_START, new QuantityType<>(register, Units.WATT_HOUR));
+                    }
+                    transaction = new OpenTransaction(known.id(), remoteId,
+                            register != null ? register : known.meterStart(), known.authorized() || idTag != null,
+                            known.awaitsRegister() && register == null);
+                }
+            }
             if (idTag != null) {
                 publish(started, CHANNEL_ID_TAG, new StringType(idTag));
             }
         }
+        if (resend) {
+            applyLimit(started);
+        }
     }
 
     private void publishSessionEnergy(long started, @Nullable State register) {
-        Integer start = meterStart;
+        OpenTransaction open = transaction;
+        Integer start = open == null ? null : open.meterStart();
         if (start == null || !(register instanceof QuantityType<?> reading)) {
             return;
         }
@@ -1713,16 +1888,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
             ForgottenTransaction late = forgotten;
             if (late != null && late.transactionId() == event.transactionId()) {
                 forgotten = null;
-                publishStopReading(started, event, late.meterStart(), transactionId == null);
+                publishStopReading(started, event, late.meterStart(), transaction == null);
                 publishStopTimestamp(started, event);
                 return;
             }
-            publishStopReading(started, event, meterStart, true);
+            OpenTransaction open = transaction;
+            publishStopReading(started, event, open == null ? null : open.meterStart(), true);
             // Energy totals must land before transaction-id clears, or a rule triggered by the end reads the mid-
             // session value.
-            transactionId = null;
-            remoteTransactionId = null;
-            meterStart = null;
+            transaction = null;
+            rebooted = false;
             publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
             publishStopTimestamp(started, event);
             resend = carryLimitPastTransaction();
@@ -1766,18 +1941,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
      * @return whether the limit has to go out again
      */
     private boolean forgetOpenTransaction(long started) {
-        Integer stale = transactionId;
+        OpenTransaction stale = transaction;
         if (stale == null) {
             return false;
         }
-        forgotten = new ForgottenTransaction(stale, meterStart);
-        transactionId = null;
-        remoteTransactionId = null;
-        meterStart = null;
+        forgotten = new ForgottenTransaction(stale.id(), stale.meterStart());
+        transaction = null;
         publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
         OcppChargePointHandler cp = chargePoint;
         if (cp != null) {
-            cp.transactionCompleted(stale);
+            cp.transactionCompleted(stale.id());
         }
         return carryLimitPastTransaction();
     }

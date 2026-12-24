@@ -32,6 +32,7 @@ import eu.chargetime.ocpp.v201.model.messages.DataTransferRequest;
 import eu.chargetime.ocpp.v201.model.messages.GetLocalListVersionResponse;
 import eu.chargetime.ocpp.v201.model.messages.RequestStartTransactionRequest;
 import eu.chargetime.ocpp.v201.model.messages.RequestStopTransactionRequest;
+import eu.chargetime.ocpp.v201.model.messages.RequestStopTransactionResponse;
 import eu.chargetime.ocpp.v201.model.messages.ResetRequest;
 import eu.chargetime.ocpp.v201.model.messages.ResetResponse;
 import eu.chargetime.ocpp.v201.model.messages.SendLocalListRequest;
@@ -40,6 +41,8 @@ import eu.chargetime.ocpp.v201.model.messages.SetChargingProfileResponse;
 import eu.chargetime.ocpp.v201.model.messages.SetDisplayMessageRequest;
 import eu.chargetime.ocpp.v201.model.messages.SetVariablesRequest;
 import eu.chargetime.ocpp.v201.model.messages.SetVariablesResponse;
+import eu.chargetime.ocpp.v201.model.messages.TriggerMessageRequest;
+import eu.chargetime.ocpp.v201.model.messages.UnlockConnectorResponse;
 import eu.chargetime.ocpp.v201.model.types.AuthorizationStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.ChargingProfilePurposeEnum;
 import eu.chargetime.ocpp.v201.model.types.ChargingProfileStatusEnum;
@@ -49,10 +52,12 @@ import eu.chargetime.ocpp.v201.model.types.Component;
 import eu.chargetime.ocpp.v201.model.types.IdTokenEnum;
 import eu.chargetime.ocpp.v201.model.types.MessageFormatEnum;
 import eu.chargetime.ocpp.v201.model.types.OperationalStatusEnum;
+import eu.chargetime.ocpp.v201.model.types.RequestStartStopStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.ResetEnum;
 import eu.chargetime.ocpp.v201.model.types.ResetStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.SetVariableResult;
 import eu.chargetime.ocpp.v201.model.types.SetVariableStatusEnum;
+import eu.chargetime.ocpp.v201.model.types.UnlockStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.UpdateEnum;
 import eu.chargetime.ocpp.v201.model.types.Variable;
 
@@ -289,6 +294,41 @@ class Ocpp201CommandsTest {
         SetVariablesResponse response = new SetVariablesResponse(new SetVariableResult[] { refused });
 
         assertEquals("OCPPCommCtrlr.NetworkConfigurationPriority=Rejected", commands.describe(response));
+    }
+
+    @Test
+    void anEmptiedLocalListIsSentWithoutTheField() {
+        SendLocalListRequest request = (SendLocalListRequest) commands.sendLocalList(3, Map.of());
+
+        assertNull(request.getLocalAuthorizationList());
+        assertTrue(request.validate());
+    }
+
+    @Test
+    void aStatusTriggerNamesTheConnectorAndTheOthersOnlyTheEvse() {
+        TriggerMessageRequest status = (TriggerMessageRequest) commands.triggerStatusNotification(2);
+        TriggerMessageRequest event = (TriggerMessageRequest) commands.triggerTransactionEvent(2);
+
+        assertEquals(2, status.getEvse().getId());
+        assertEquals(1, status.getEvse().getConnectorId());
+        assertEquals(2, event.getEvse().getId());
+        assertNull(event.getEvse().getConnectorId());
+    }
+
+    @Test
+    void aLimitIsSentWithOneDecimal() {
+        SetChargingProfileRequest request = (SetChargingProfileRequest) commands.setChargingProfile(1, 6.333, false, 0,
+                true, null, null);
+
+        assertEquals(6.3,
+                request.getChargingProfile().getChargingSchedule()[0].getChargingSchedulePeriod()[0].getLimit());
+    }
+
+    @Test
+    void aRefusedStopOrUnlockIsNotAccepted() {
+        assertFalse(commands.isAccepted(new RequestStopTransactionResponse(RequestStartStopStatusEnum.Rejected)));
+        assertFalse(commands.isAccepted(new UnlockConnectorResponse(UnlockStatusEnum.UnlockFailed)));
+        assertTrue(commands.isAccepted(new UnlockConnectorResponse(UnlockStatusEnum.Unlocked)));
     }
 
     private static Map<String, TokenType> tokens(String... ids) {

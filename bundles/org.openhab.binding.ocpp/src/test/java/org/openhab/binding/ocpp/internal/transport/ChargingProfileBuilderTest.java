@@ -150,4 +150,12 @@ class ChargingProfileBuilderTest {
         assertEquals(ChargingProfilePurposeType.ChargePointMaxProfile, request.getChargingProfilePurpose());
         assertEquals(0, request.getStackLevel().intValue());
     }
+
+    @Test
+    void aLimitIsSentWithOneDecimal() {
+        eu.chargetime.ocpp.model.smartcharging.SetChargingProfileRequest request = ChargingProfileBuilder.limit(1,
+                eu.chargetime.ocpp.model.core.ChargingRateUnitType.A, 6.333, null, false, null);
+        assertEquals(6.3, request.getCsChargingProfiles().getChargingSchedule().getChargingSchedulePeriod()[0]
+                .getLimit().doubleValue());
+    }
 }

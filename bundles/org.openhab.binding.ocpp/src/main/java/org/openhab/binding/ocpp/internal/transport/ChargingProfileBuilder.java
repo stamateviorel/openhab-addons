@@ -46,6 +46,11 @@ public final class ChargingProfileBuilder {
     private ChargingProfileBuilder() {
     }
 
+    /** The limit as it goes on the wire: OCPP allows one decimal in a schedule period limit. */
+    public static double wireLimit(double value) {
+        return Double.isNaN(value) ? value : Math.round(value * 10) / 10.0;
+    }
+
     public static SetChargingProfileRequest limit(int connectorId, ChargingRateUnitType unit, double value,
             @Nullable Integer numberPhases, boolean forceTxDefault, @Nullable Integer transactionId) {
         return limit(connectorId, unit, value, numberPhases, forceTxDefault, transactionId, false,
@@ -64,7 +69,7 @@ public final class ChargingProfileBuilder {
         ChargingProfilePurposeType purpose = chargePointMax ? ChargingProfilePurposeType.ChargePointMaxProfile
                 : useTxProfile ? ChargingProfilePurposeType.TxProfile : ChargingProfilePurposeType.TxDefaultProfile;
 
-        ChargingSchedulePeriod period = new ChargingSchedulePeriod(0, value);
+        ChargingSchedulePeriod period = new ChargingSchedulePeriod(0, wireLimit(value));
         if (numberPhases != null) {
             period.setNumberPhases(numberPhases);
         }

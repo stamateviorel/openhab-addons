@@ -43,6 +43,11 @@ public interface OcppCommands {
 
     Request triggerMeterValues(int connectorId);
 
+    /** Asks what an open transaction is doing; null on a version whose connector status already says so. */
+    default @Nullable Request triggerTransactionEvent(int connectorId) {
+        return null;
+    }
+
     /** {@code value} is final (0 for pause), in the unit the caller chose. */
     Request setChargingProfile(int connectorId, double value, boolean inWatts, int numberPhases, boolean txDefault,
             @Nullable Integer transactionId, @Nullable String remoteId);
@@ -54,8 +59,8 @@ public interface OcppCommands {
 
     /**
      * As above, or with {@code chargePointMax} the cap as a ChargePointMaxProfile on connector 0, for chargers
-     * that store a TxProfile/TxDefaultProfile but do not apply it during a charge. A version without it ignores
-     * the flag.
+     * that store a TxProfile/TxDefaultProfile but do not apply it during a charge. Only for a version that
+     * {@link #supportsChargePointMax()}.
      */
     default Request setChargingProfile(int connectorId, double value, boolean inWatts, int numberPhases,
             boolean txDefault, @Nullable Integer transactionId, @Nullable String remoteId, boolean chargePointMax) {
@@ -65,6 +70,15 @@ public interface OcppCommands {
     /** Clears what {@link #setChargingProfile} with the same {@code chargePointMax} set. */
     default Request clearChargingProfile(int connectorId, boolean chargePointMax) {
         return clearChargingProfile(connectorId);
+    }
+
+    default boolean supportsChargePointMax() {
+        return false;
+    }
+
+    /** Whether a transaction that was open is over once the charger has rebooted, with or without its end. */
+    default boolean rebootEndsTransactions() {
+        return false;
     }
 
     /** What the charger applies on the connector right now; null on a version this binding does not read it on. */

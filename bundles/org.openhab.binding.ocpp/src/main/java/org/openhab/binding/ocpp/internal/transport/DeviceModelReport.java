@@ -49,7 +49,7 @@ public class DeviceModelReport {
     private final Map<String, String> values = new LinkedHashMap<>();
     private final Set<Integer> evseIds = new TreeSet<>();
     private final Set<String> featureProfiles = new LinkedHashSet<>();
-    private boolean sawController;
+    private boolean smartChargingStated;
 
     /** Absorb one NotifyReport. Returns true once the charger says no more are coming. */
     public boolean add(NotifyReportRequest request) {
@@ -90,23 +90,19 @@ public class DeviceModelReport {
         boolean available = Boolean.parseBoolean(value);
         switch (component + "." + variable) {
             case SMART_CHARGING_CTRLR + ".Available" -> {
-                sawController = true;
+                smartChargingStated = true;
                 profile("SmartCharging", available);
             }
             case SMART_CHARGING_CTRLR + ".Enabled" -> {
-                sawController = true;
+                smartChargingStated = true;
                 if (!values.containsKey(SMART_CHARGING_CTRLR + ".Available")) {
                     profile("SmartCharging", available);
                 }
             }
-            case LOCAL_AUTH_CTRLR + ".Available" -> {
-                sawController = true;
-                profile("LocalAuthListManagement", available);
-            }
+            case LOCAL_AUTH_CTRLR + ".Available" -> localAuthList(available);
             case LOCAL_AUTH_CTRLR + ".Enabled" -> {
-                sawController = true;
                 if (!values.containsKey(LOCAL_AUTH_CTRLR + ".Available")) {
-                    profile("LocalAuthListManagement", available);
+                    localAuthList(available);
                 }
             }
             // Phases3to1 is the 2.0.1 count-switch flag; ACPhaseSwitchingSupported is phase selection, seen
@@ -119,6 +115,11 @@ public class DeviceModelReport {
             default -> {
             }
         }
+    }
+
+    private void localAuthList(boolean supported) {
+        profile(ChargerCapabilities.LOCAL_AUTH_LIST_PROFILE, supported);
+        values.put(ChargerCapabilities.LOCAL_AUTH_LIST_PROFILE, Boolean.toString(supported));
     }
 
     private void profile(String name, boolean supported) {
@@ -162,8 +163,8 @@ public class DeviceModelReport {
 
     public Map<String, String> asConfigurationKeys() {
         Map<String, String> keys = new LinkedHashMap<>(values);
-        if (sawController) {
-            // Empty means "none supported"; absent means "unknown" to ChargerCapabilities.
+        if (smartChargingStated) {
+            // A profile missing from the list reads as unsupported, so without word on smart charging there is no list.
             keys.put("SupportedFeatureProfiles", String.join(",", featureProfiles));
         }
         // 2.0.1 has no connector count; the highest EVSE id the report names stands in, since callers count 1..n.

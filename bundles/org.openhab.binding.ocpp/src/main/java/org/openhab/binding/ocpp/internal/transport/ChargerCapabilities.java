@@ -43,7 +43,7 @@ public final class ChargerCapabilities {
     private static final String NUMBER_OF_CONNECTORS = "NumberOfConnectors";
     private static final String CONNECTOR_SWITCH_3_TO_1_PHASE = "ConnectorSwitch3to1PhaseSupported";
     private static final String SMART_CHARGING_PROFILE = "SmartCharging";
-    private static final String LOCAL_AUTH_LIST_PROFILE = "LocalAuthListManagement";
+    static final String LOCAL_AUTH_LIST_PROFILE = "LocalAuthListManagement";
     private static final String RATE_UNIT_CURRENT = "Current";
     private static final String RATE_UNIT_POWER = "Power";
 
@@ -119,7 +119,8 @@ public final class ChargerCapabilities {
     }
 
     public Optional<Boolean> supportsLocalAuthList() {
-        return supportsFeatureProfile(LOCAL_AUTH_LIST_PROFILE);
+        // A 2.0.1 report can state this one without naming the other profiles.
+        return supportsFeatureProfile(LOCAL_AUTH_LIST_PROFILE).or(() -> bool(LOCAL_AUTH_LIST_PROFILE));
     }
 
     public Optional<Set<String>> allowedChargingRateUnits() {

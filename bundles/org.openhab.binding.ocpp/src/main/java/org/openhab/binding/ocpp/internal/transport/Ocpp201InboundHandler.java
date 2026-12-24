@@ -14,7 +14,6 @@ package org.openhab.binding.ocpp.internal.transport;
 
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +26,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.ocpp.internal.transport.event.ConnectorStatus;
 import org.openhab.binding.ocpp.internal.transport.event.MeterSample;
 import org.openhab.binding.ocpp.internal.transport.event.StatusInfo;
+import org.openhab.binding.ocpp.internal.transport.event.TokenType;
 import org.openhab.binding.ocpp.internal.transport.event.TransactionEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,7 +82,7 @@ import eu.chargetime.ocpp.v201.model.messages.StatusNotificationResponse;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventRequest;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventResponse;
 import eu.chargetime.ocpp.v201.model.types.AuthorizationStatusEnum;
-import eu.chargetime.ocpp.v201.model.types.ConnectorStatusEnum;
+import eu.chargetime.ocpp.v201.model.types.BootReasonEnum;
 import eu.chargetime.ocpp.v201.model.types.DataTransferStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.EVSE;
 import eu.chargetime.ocpp.v201.model.types.GenericStatusEnum;
@@ -105,8 +105,8 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         ServerDataTransferEventHandler, ServerSecurityEventHandler, ServerDisplayMessageEventHandler,
         ServerDiagnosticsEventHandler, ServerSmartChargingEventHandler {
 
-    // A station's replay window is minutes, so a few hundred remembered transactions is generous.
-    private static final int REMEMBERED_TRANSACTIONS = 256;
+    // Per charger. A station's replay window is minutes, so this many remembered transactions is generous.
+    private static final int REMEMBERED_TRANSACTIONS = 64;
     private static final int TRANSACTION_ENDED = Integer.MAX_VALUE;
 
     private final Logger logger = LoggerFactory.getLogger(Ocpp201InboundHandler.class);
@@ -115,12 +115,16 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     private final Map<String, Integer> transactionIds = new ConcurrentHashMap<>();
     // A TransactionEvent need not repeat the EVSE after Started.
     private final Map<String, Integer> transactionConnectors = new ConcurrentHashMap<>();
+    // A station with several EVSEs may open a transaction before one is chosen, so its start waits here until a
+    // later event says where it runs.
+    private final Map<String, TransactionEvent> unplacedStarts = new ConcurrentHashMap<>();
+    // The last state each transaction reported from its offline queue, for a live event that does not repeat it.
+    private final Map<String, ConnectorStatus> offlineStates = new ConcurrentHashMap<>();
     private final Map<String, DeviceModelReport> reports = new ConcurrentHashMap<>();
     // Socket to charger id, so transaction state can be keyed per charger and survive a reconnect.
     private final Map<UUID, String> sessionIdentity = new ConcurrentHashMap<>();
-    // Bounded because an entry outlives the transaction it guards; see isReplay.
-    private final Map<String, Integer> lastSeqNo = Collections
-            .synchronizedMap(new BoundedMap<>(REMEMBERED_TRANSACTIONS));
+    // By charger and transaction id. Bounded because an entry outlives the transaction it guards; see isReplay.
+    private final Map<String, Map<String, Integer>> lastSeqNo = new ConcurrentHashMap<>();
 
     public Ocpp201InboundHandler(OcppServerListener listener) {
         this.listener = listener;
@@ -130,8 +134,10 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     @NonNullByDefault({})
     public BootNotificationResponse handleBootNotificationRequest(UUID sessionIndex, BootNotificationRequest request) {
         logger.debug("BootNotification (2.0.1) from session {}: reason={}", sessionIndex, request.getReason());
-        // A reboot ends every transaction the charger had open.
-        forgetTransactions(sessionIndex);
+        // A reboot ends every transaction the charger had open; a triggered BootNotification is no reboot.
+        if (request.getReason() != BootReasonEnum.Triggered) {
+            forgetTransactions(sessionIndex);
+        }
         deliver("BootNotification", sessionIndex,
                 () -> listener.onBootNotification(sessionIndex, Ocpp201Events.toBootInfo(request)));
         return new BootNotificationResponse(ZonedDateTime.now(ZoneOffset.UTC), listener.heartbeatFor(sessionIndex),
@@ -150,6 +156,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     @NonNullByDefault({})
     public NotifyReportResponse handleNotifyReportRequest(UUID sessionIndex, NotifyReportRequest request) {
         logger.debug("NotifyReport from session {} seq {} tbc {}", sessionIndex, request.getSeqNo(), request.getTbc());
+        alive(sessionIndex);
         // A charger can have more than one report in flight; requestId says which this belongs to.
         String key = sessionIndex + "/" + request.getRequestId();
         // The chunks of one report can arrive on different threads, so absorbing a chunk, reading the
@@ -175,6 +182,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     public DataTransferResponse handleDataTransferRequest(UUID sessionIndex, DataTransferRequest request) {
         logger.debug("DataTransfer from session {} vendor {} message {}: {}", sessionIndex, request.getVendorId(),
                 request.getMessageId(), request.getData());
+        alive(sessionIndex);
         return new DataTransferResponse(DataTransferStatusEnum.UnknownVendorId);
     }
 
@@ -184,6 +192,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             SecurityEventNotificationRequest request) {
         logger.debug("Security event from session {}: {} at {} ({})", sessionIndex, request.getType(),
                 request.getTimestamp(), request.getTechInfo());
+        alive(sessionIndex);
         return new SecurityEventNotificationResponse();
     }
 
@@ -191,6 +200,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     @NonNullByDefault({})
     public SignCertificateResponse handleSignCertificateRequest(UUID sessionIndex, SignCertificateRequest request) {
         logger.debug("SignCertificate from session {} refused — no certificate authority", sessionIndex);
+        alive(sessionIndex);
         return new SignCertificateResponse(GenericStatusEnum.Rejected);
     }
 
@@ -200,6 +210,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             NotifyDisplayMessagesRequest request) {
         logger.debug("NotifyDisplayMessages from session {} request {}: {} message(s)", sessionIndex,
                 request.getRequestId(), request.getMessageInfo() == null ? 0 : request.getMessageInfo().length);
+        alive(sessionIndex);
         return new NotifyDisplayMessagesResponse();
     }
 
@@ -208,6 +219,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     public LogStatusNotificationResponse handleLogStatusNotificationRequest(UUID sessionIndex,
             LogStatusNotificationRequest request) {
         logger.debug("Log upload on session {}: {}", sessionIndex, request.getStatus());
+        alive(sessionIndex);
         return new LogStatusNotificationResponse();
     }
 
@@ -216,6 +228,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     public NotifyCustomerInformationResponse handleNotifyCustomerInformationRequest(UUID sessionIndex,
             NotifyCustomerInformationRequest request) {
         logger.debug("CustomerInformation from session {} request {}", sessionIndex, request.getRequestId());
+        alive(sessionIndex);
         return new NotifyCustomerInformationResponse();
     }
 
@@ -225,6 +238,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             NotifyMonitoringReportRequest request) {
         logger.debug("MonitoringReport from session {} request {} seq {}", sessionIndex, request.getRequestId(),
                 request.getSeqNo());
+        alive(sessionIndex);
         return new NotifyMonitoringReportResponse();
     }
 
@@ -236,6 +250,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             NotifyChargingLimitRequest request) {
         logger.debug("NotifyChargingLimit from session {} evse {}: {}", sessionIndex, request.getEvseId(),
                 request.getChargingLimit() == null ? null : request.getChargingLimit().getChargingLimitSource());
+        alive(sessionIndex);
         return new NotifyChargingLimitResponse();
     }
 
@@ -245,6 +260,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             ClearedChargingLimitRequest request) {
         logger.debug("ClearedChargingLimit from session {} evse {}: {}", sessionIndex, request.getEvseId(),
                 request.getChargingLimitSource());
+        alive(sessionIndex);
         return new ClearedChargingLimitResponse();
     }
 
@@ -255,6 +271,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         logger.debug("ReportChargingProfiles from session {} evse {} request {}: {} profile(s)", sessionIndex,
                 request.getEvseId(), request.getRequestId(),
                 request.getChargingProfile() == null ? 0 : request.getChargingProfile().length);
+        alive(sessionIndex);
         return new ReportChargingProfilesResponse();
     }
 
@@ -263,6 +280,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     public NotifyEVChargingNeedsResponse handleNotifyEVChargingNeedsRequest(UUID sessionIndex,
             NotifyEVChargingNeedsRequest request) {
         logger.debug("NotifyEVChargingNeeds from session {} evse {}", sessionIndex, request.getEvseId());
+        alive(sessionIndex);
         // Accepted would promise the ISO 15118 schedule the car asked for; the binding negotiates none.
         return new NotifyEVChargingNeedsResponse(NotifyEVChargingNeedsStatusEnum.Rejected);
     }
@@ -272,6 +290,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
     public NotifyEVChargingScheduleResponse handleNotifyEVChargingScheduleRequest(UUID sessionIndex,
             NotifyEVChargingScheduleRequest request) {
         logger.debug("NotifyEVChargingSchedule from session {} evse {}", sessionIndex, request.getEvseId());
+        alive(sessionIndex);
         return new NotifyEVChargingScheduleResponse(GenericStatusEnum.Accepted);
     }
 
@@ -293,9 +312,9 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         String prefix = identity(session) + "/";
         transactionIds.keySet().removeIf(key -> key.startsWith(prefix));
         transactionConnectors.keySet().removeIf(key -> key.startsWith(prefix));
-        synchronized (lastSeqNo) {
-            lastSeqNo.keySet().removeIf(key -> key.startsWith(prefix));
-        }
+        unplacedStarts.keySet().removeIf(key -> key.startsWith(prefix));
+        offlineStates.keySet().removeIf(key -> key.startsWith(prefix));
+        lastSeqNo.remove(identity(session));
     }
 
     private String identity(UUID session) {
@@ -309,33 +328,16 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
             StatusNotificationRequest request) {
         logger.debug("StatusNotification (2.0.1) from session {} evse {}: {}", sessionIndex, request.getEvseId(),
                 request.getConnectorStatus());
-        // Occupied maps to PREPARING and would regress the state the open transaction already reported.
-        if (request.getConnectorStatus() == ConnectorStatusEnum.Occupied
-                && hasOpenTransaction(sessionIndex, request.getEvseId())) {
-            return new StatusNotificationResponse();
-        }
         deliver("StatusNotification", sessionIndex,
                 () -> listener.onStatusNotification(sessionIndex, Ocpp201Events.toStatusInfo(request)));
         return new StatusNotificationResponse();
-    }
-
-    private boolean hasOpenTransaction(UUID session, @Nullable Integer evseId) {
-        if (evseId == null) {
-            return false;
-        }
-        String prefix = identity(session) + "/";
-        for (Map.Entry<String, Integer> entry : transactionConnectors.entrySet()) {
-            if (entry.getKey().startsWith(prefix) && evseId.equals(entry.getValue())) {
-                return true;
-            }
-        }
-        return false;
     }
 
     @Override
     @NonNullByDefault({})
     public NotifyEventResponse handleNotifyEventRequest(UUID sessionIndex, NotifyEventRequest request) {
         logger.debug("NotifyEvent from session {}", sessionIndex);
+        alive(sessionIndex);
         return new NotifyEventResponse();
     }
 
@@ -355,6 +357,7 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         String idToken = tokenOf(request.getIdToken());
         boolean authorized = listener.isTagAuthorized(idToken);
         logger.debug("Authorize (2.0.1) from session {} idToken {} -> {}", sessionIndex, idToken, authorized);
+        alive(sessionIndex);
         listener.onAuthorize(sessionIndex, idToken, Ocpp201Events.toTokenType(typeOf(request.getIdToken())));
         return new AuthorizeResponse(
                 new IdTokenInfo(authorized ? AuthorizationStatusEnum.Accepted : AuthorizationStatusEnum.Invalid));
@@ -377,17 +380,20 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         // Refused before the replay guard records it, so a retransmitted refused start is refused again.
         if (!authorized && kind == TransactionEvent.Kind.STARTED) {
             logger.debug("TransactionEvent {} from session {} tx {} refused", kind, sessionIndex, remoteId);
+            alive(sessionIndex);
             return refused();
         }
         if (remoteId != null && isReplay(sessionIndex, remoteId, request.getSeqNo())) {
             logger.debug("TransactionEvent {} for {} seq {} already seen (offline={}); not counted again", kind,
                     remoteId, request.getSeqNo(), request.getOffline());
+            alive(sessionIndex);
             return authorizationOf(idToken, authorized);
         }
         int transactionId = idFor(sessionIndex, remoteId);
         if (transactionId <= 0) {
             logger.warn("TransactionEvent {} from session {} tx {} refused: no transaction id available", kind,
                     sessionIndex, remoteId);
+            retractSeqNo(sessionIndex, remoteId, request.getSeqNo());
             return refused();
         }
         logger.debug("TransactionEvent {} from session {} tx {} -> id {} ({})", kind, sessionIndex, remoteId,
@@ -402,28 +408,109 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         TransactionEvent event = new TransactionEvent(kind, connectorId, transactionId, remoteId,
                 authorized ? idToken : null, Ocpp201Events.toTokenType(typeOf(request.getIdToken())), meterWh,
                 request.getTimestamp(), reason);
-        deliver("TransactionEvent", sessionIndex, () -> listener.onTransactionEvent(sessionIndex, event));
+        if (connectorId == null && remoteId != null && holdUnplaced(key(sessionIndex, remoteId), event)) {
+            alive(sessionIndex);
+            return authorizationOf(idToken, authorized);
+        }
+        if (!deliverTransaction(sessionIndex, event)) {
+            // The socket was replaced while this was read. The station gets no answer on it and sends the event
+            // again on the new one, where it must not pass for a replay.
+            retractSeqNo(sessionIndex, remoteId, request.getSeqNo());
+            return authorizationOf(idToken, authorized);
+        }
         if (connectorId != null) {
+            // Readings and states queued while offline are history by now; only what became of the transaction counts.
+            boolean live = !Boolean.TRUE.equals(request.getOffline());
             // A 2.0.1 TransactionEvent carries meter values and charging state on every kind, not only
             // Updated.
             MeterSample sample = new MeterSample(connectorId, blocks, transactionId);
-            if (!blocks.isEmpty()) {
+            if (live && !blocks.isEmpty()) {
                 deliver("TransactionEvent[MeterValues]", sessionIndex,
                         () -> listener.onMeterValues(sessionIndex, sample));
             }
-            if (chargingState != null) {
-                deliver("TransactionEvent[Status]", sessionIndex, () -> listener.onStatusNotification(sessionIndex,
-                        new StatusInfo(connectorId, chargingState, null)));
+            ConnectorStatus status = liveState(remoteId == null ? null : key(sessionIndex, remoteId), live,
+                    chargingState);
+            if (kind == TransactionEvent.Kind.ENDED) {
+                // The connector stays Occupied, so no StatusNotification follows to say the charge is over.
+                status = live && chargingState == ConnectorStatus.PREPARING ? chargingState : ConnectorStatus.FINISHING;
+            }
+            if (status != null) {
+                StatusInfo state = new StatusInfo(connectorId, status, null);
+                deliver("TransactionEvent[Status]", sessionIndex,
+                        () -> listener.onStatusNotification(sessionIndex, state));
             }
         }
         if (kind == TransactionEvent.Kind.ENDED && remoteId != null) {
             String key = key(sessionIndex, remoteId);
             transactionIds.remove(key);
             transactionConnectors.remove(key);
-            lastSeqNo.put(key, TRANSACTION_ENDED);
+            unplacedStarts.remove(key);
+            offlineStates.remove(key);
+            Map<String, Integer> seen = seqNosOf(sessionIndex);
+            synchronized (seen) {
+                seen.put(remoteId, TRANSACTION_ENDED);
+            }
         }
 
         return authorizationOf(idToken, authorized);
+    }
+
+    private @Nullable ConnectorStatus liveState(@Nullable String key, boolean live, @Nullable ConnectorStatus stated) {
+        if (key == null) {
+            return live ? stated : null;
+        }
+        if (!live) {
+            if (stated != null) {
+                offlineStates.put(key, stated);
+            }
+            return null;
+        }
+        ConnectorStatus queued = offlineStates.remove(key);
+        return stated != null ? stated : queued;
+    }
+
+    /** Keeps a start that names no EVSE, and the token a later event adds to it, until an event says where it runs. */
+    private boolean holdUnplaced(String key, TransactionEvent event) {
+        if (event.kind() == TransactionEvent.Kind.ENDED) {
+            return false;
+        }
+        return unplacedStarts.compute(key,
+                (ignored, held) -> event.kind() == TransactionEvent.Kind.STARTED ? event
+                        : held != null && held.idToken() == null ? start(held, null, event.idToken(), event.tokenType())
+                                : held) != null;
+    }
+
+    private static TransactionEvent start(TransactionEvent held, @Nullable Integer connectorId,
+            @Nullable String idToken, TokenType tokenType) {
+        return new TransactionEvent(TransactionEvent.Kind.STARTED, connectorId, held.transactionId(), held.remoteId(),
+                idToken, tokenType, held.meterWh(), held.timestamp(), held.reason());
+    }
+
+    /** @return false if the listener no longer knows the session, so the event was not taken */
+    private boolean deliverTransaction(UUID session, TransactionEvent event) {
+        String remoteId = event.remoteId();
+        Integer connectorId = event.connectorId();
+        String key = remoteId == null ? null : key(session, remoteId);
+        TransactionEvent held = key == null || connectorId == null ? null : unplacedStarts.remove(key);
+        if (key != null && held != null && event.kind() != TransactionEvent.Kind.STARTED) {
+            boolean named = held.idToken() != null;
+            TransactionEvent placed = start(held, connectorId, named ? held.idToken() : event.idToken(),
+                    named ? held.tokenType() : event.tokenType());
+            if (!take(session, placed)) {
+                unplacedStarts.put(key, held);
+                return false;
+            }
+        }
+        return take(session, event);
+    }
+
+    private boolean take(UUID session, TransactionEvent event) {
+        try {
+            return listener.onTransactionEvent(session, event);
+        } catch (RuntimeException e) {
+            logger.warn("Failed to process TransactionEvent from session {}", session, e);
+            return true;
+        }
     }
 
     private static TransactionEventResponse refused() {
@@ -450,16 +537,40 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
         if (seqNo == null) {
             return false;
         }
-        String key = key(session, remoteId);
+        Map<String, Integer> seen = seqNosOf(session);
         // Handler bodies run concurrently, so the read and the write must share the map's lock.
-        synchronized (lastSeqNo) {
-            Integer previous = lastSeqNo.get(key);
+        synchronized (seen) {
+            Integer previous = seen.get(remoteId);
             if (previous != null && seqNo <= previous) {
                 return true;
             }
-            lastSeqNo.put(key, seqNo);
+            seen.put(remoteId, seqNo);
             return false;
         }
+    }
+
+    /** Takes back what isReplay recorded for an event that was not processed after all. */
+    private void retractSeqNo(UUID session, @Nullable String remoteId, @Nullable Integer seqNo) {
+        if (remoteId == null || seqNo == null) {
+            return;
+        }
+        Map<String, Integer> seen = seqNosOf(session);
+        synchronized (seen) {
+            if (seqNo.equals(seen.get(remoteId))) {
+                seen.put(remoteId, seqNo - 1);
+            }
+        }
+    }
+
+    private Map<String, Integer> seqNosOf(UUID session) {
+        String identity = identity(session);
+        Map<String, Integer> seen = lastSeqNo.get(identity);
+        if (seen == null) {
+            Map<String, Integer> created = new BoundedMap<>(REMEMBERED_TRANSACTIONS);
+            Map<String, Integer> raced = lastSeqNo.putIfAbsent(identity, created);
+            seen = raced != null ? raced : created;
+        }
+        return seen;
     }
 
     private int idFor(UUID session, @Nullable String remoteId) {
@@ -533,6 +644,11 @@ public class Ocpp201InboundHandler implements ServerProvisioningEventHandler, Se
 
     private static @Nullable IdTokenEnum typeOf(@Nullable IdToken idToken) {
         return idToken == null ? null : idToken.getType();
+    }
+
+    /** Any request proves the charger is there; 2.0.1 sends a Heartbeat only after a silence. */
+    private void alive(UUID session) {
+        deliver("activity", session, () -> listener.onHeartbeat(session));
     }
 
     /** Deliver an inbound message to the listener without letting a throw there starve the response. */

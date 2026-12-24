@@ -87,7 +87,7 @@ For the charger's own offline authorization cache, see the `chargepoint` `local-
 | --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | -------- | -------- |
 | connectorId           | integer | OCPP connector number (1..N)                                                                                                                                       | 1       | no       | no       |
 | forceTxDefaultProfile | boolean | Always send the charge limit as a TxDefaultProfile, even during a transaction. Needed for chargers that reject a TxProfile outside one                             | false   | no       | yes      |
-| profilePurpose        | text    | `auto` (TxProfile during a transaction, TxDefaultProfile outside one) or `ChargePointMaxProfile` (the limit as the charge point's maximum on connector 0). See below | auto    | no       | yes      |
+| profilePurpose        | text    | `auto` (TxProfile during a transaction, TxDefaultProfile outside one) or `ChargePointMaxProfile` (the limit as the charge point's maximum on connector 0, OCPP 1.6 only). See below | auto    | no       | yes      |
 | profileMinIntervalMs  | integer | Minimum spacing (ms) between SetChargingProfile sends; rapid changes are coalesced. 0 disables                                                                     | 0       | no       | yes      |
 | startLimit            | decimal | Current (A) every new charge starts at: when a charge ends the connector goes back to it with pause off. Empty carries the last limit and pause over           |         | no       | yes      |
 | hardwareMaxCurrentKey | text    | Vendor ChangeConfiguration key backing the `hardware-max-current` channel. Empty disables that channel                                                             | (empty) | no       | yes      |
@@ -126,7 +126,7 @@ Editing the connector's configuration clears it too, for a charger that needs a 
 Only a refusal of a plain current default (`TxDefaultProfile` in amps, no phase count) counts: a refused `TxProfile`, watts profile or phase count does not switch profiles off, and a profile refused for its `numberPhases` is sent once more without it, after which the phase count is left out until the charger reboots or the connector is edited.
 A refused `ClearChargingProfile` never arms it: that is a message of its own, and a charger can lack it while smart charging itself works.
 Set this option to skip even the first attempt, and drive such a charger's current through the `hardware-max-current` channel with a vendor key instead.
-`remoteStartRetries` is for a charger that intermittently ignores the first `RemoteStartTransaction`: the binding re-sends it up to that many times, a few seconds apart, and stops as soon as a transaction starts, so it never double-starts.
+`remoteStartRetries` is for a charger that intermittently ignores the first `RemoteStartTransaction`: the binding re-sends it up to that many times, a few seconds apart, and stops as soon as a transaction starts (or, where a 2.0.1 charger opens one on plug-in, has its card), so it never double-starts.
 Off (0) by default, so a charger that answers first time is unaffected.
 `externalEnergyItem` is for a charger with no internal meter (a Phoenix CHARX, say): point it at a Number item fed by a separate meter, such as a Modbus energy clamp, and the binding uses that item for the session's energy instead of the charger's own meter.
 Without it, a meter-less charger logs sessions with zero energy.
@@ -136,6 +136,7 @@ An **instantaneous power** reading (`power-kw` or `power-w`) is sampled through 
 A `Number:Energy` or `Number:Power` item is converted from whatever unit it carries; a plain `Number` is taken in the unit named by the type.
 Integration samples every 30 s, which is well within tolerance for the roughly steady power of a charging car.
 A power integration is persisted every 30 s and resumes after a restart from the last saved reading, so only the energy between that sample and the restart is not counted.
+This mode is for OCPP 1.6 only; a charger connected on 2.0.1 gets its limit as `auto` sends it.
 
 ### `cpms-user`
 
@@ -282,7 +283,7 @@ A `power-limit` of 0 stops the charge too, and `clear-limit` removes it along wi
 The phase count travels in the charging profile, so with no `charge-limit` or `power-limit` set it is held and goes out with the next one.
 It only takes effect on a charger that supports phase switching (its `ConnectorSwitch3to1PhaseSupported` is true), and when set it also drives the amps→watts conversion above.
 `pause` suspends charging with a 0 A profile without ending the transaction; switching it off resumes — at your `charge-limit` if one is set, otherwise by removing the cap so the charger returns to its own maximum — distinct from `charging`, which ends the session.
-With `profilePurpose` set to `ChargePointMaxProfile` a pause is not sent at all, since 0 is no stop in that mode (see the `connector` configuration); use `charging`.
+On OCPP 1.6 with `profilePurpose` set to `ChargePointMaxProfile` a pause is not sent at all, since 0 is no stop in that mode (see the `connector` configuration); use `charging`.
 A pause is a 0 A limit, so a resume must lift the cap rather than send another 0 A, which a charger reads as "stay suspended".
 A `charge-limit` set during a pause is kept and sent when the pause ends.
 `availability` takes the connector Operative or Inoperative, `unlock` releases the cable lock, and the `chargepoint`-level `reset` performs a soft reset of the whole charger.
@@ -389,7 +390,8 @@ end
 
 ## Protocol Versions
 
-A charger picks the version at the WebSocket handshake, by asking for the `ocpp1.6` or `ocpp2.0.1` subprotocol, and keeps it for the life of the connection.
+The version is settled at the WebSocket handshake, where a charger asks for the `ocpp1.6` or `ocpp2.0.1` subprotocol, and holds for the life of the connection.
+A charger that offers both is put on 1.6.
 Nothing has to be configured for this: the same endpoint answers both, and one charger can be on 1.6 while the next is on 2.0.1.
 A charger that asks for no subprotocol at all is treated as 1.6.
 The Things, channels and users are the same either way, so a charger can be moved between versions without touching the openHAB side.
@@ -398,11 +400,15 @@ A few differences are worth knowing about, because they show up in what the chan
 
 - 2.0.1 has five connector statuses where 1.6 had nine, and moved the rest into the transaction it belongs to.
   The `charge-point-status` channel still reports the 1.6 names; `Occupied` reads as `Preparing` until the charger says what the vehicle is doing.
+- A 2.0.1 charger addresses its outlets as EVSEs, and the `connectorId` of a `connector` Thing is the EVSE number there.
+  Two plugs on one EVSE share that Thing, so its status is that of whichever plug reported last.
 - `RPM` and `Temperature` exist only in 1.6, so the `rpm` and `temperature` channels can only ever appear on a 1.6 charger.
   The five measurands 2.0.1 adds instead — `Energy.Active.Net`, `Energy.Reactive.Net`, `Energy.Apparent.Net`, `Energy.Apparent.Import` and `Energy.Apparent.Export` — have no channel and are dropped with a line in the debug log, whichever version reports them.
   Every other measurand of either version has a channel.
 - 2.0.1 lets the charger name a transaction with text rather than a number.
   The `transaction-id` channel keeps reporting the number the binding logs usage under, and the charger's own id is used when a stop has to be sent.
+- A 2.0.1 charger need not state its energy register when a transaction starts.
+  `session-energy` then counts from the first reading of that transaction.
 - Capabilities come from the 2.0.1 device model rather than a flat key list, so they arrive a moment after the charger connects rather than in a single answer.
 - A 2.0.1 charger can open a transaction on plug-in and take the card afterwards.
   The session is logged under the first token it presents, and the `id-tag` channel follows.

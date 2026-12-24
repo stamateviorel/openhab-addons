@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -42,11 +43,13 @@ import org.openhab.binding.ocpp.internal.transport.event.StatusInfo;
 import org.openhab.binding.ocpp.internal.transport.event.TokenType;
 import org.openhab.binding.ocpp.internal.transport.event.TransactionEvent;
 
+import eu.chargetime.ocpp.v201.model.messages.AuthorizeRequest;
 import eu.chargetime.ocpp.v201.model.messages.BootNotificationRequest;
 import eu.chargetime.ocpp.v201.model.messages.ClearedChargingLimitRequest;
 import eu.chargetime.ocpp.v201.model.messages.NotifyChargingLimitRequest;
 import eu.chargetime.ocpp.v201.model.messages.NotifyEVChargingNeedsRequest;
 import eu.chargetime.ocpp.v201.model.messages.NotifyEVChargingNeedsResponse;
+import eu.chargetime.ocpp.v201.model.messages.NotifyEventRequest;
 import eu.chargetime.ocpp.v201.model.messages.StatusNotificationRequest;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventRequest;
 import eu.chargetime.ocpp.v201.model.messages.TransactionEventResponse;
@@ -91,6 +94,7 @@ class Ocpp201InboundHandlerTest {
         listener = mock(OcppServerListener.class);
         when(listener.isTagAuthorized(any())).thenReturn(true);
         when(listener.heartbeatFor(any())).thenReturn(300);
+        when(listener.onTransactionEvent(any(), any())).thenReturn(true);
         // Mockito answers 0 for a boxed Integer, which would read as a known transaction.
         when(listener.knownTransactionId(any(), any())).thenReturn(null);
         when(listener.knownConnector(any(), anyInt())).thenReturn(null);
@@ -356,22 +360,120 @@ class Ocpp201InboundHandlerTest {
     }
 
     @Test
-    void aBareOccupiedIsNotDeliveredWhileTheEvseHasATransactionOpen() {
-        // The transaction events already carry the charging state; Occupied alone would only downgrade it.
+    void anEndThatNeverArrivedDoesNotHideLaterCars() {
         StatusNotificationRequest occupied = new StatusNotificationRequest(ZonedDateTime.now(ZoneOffset.UTC),
                 ConnectorStatusEnum.Occupied, 1, 1);
-        handler.handleTransactionEventRequest(session, transaction(TransactionEventEnum.Started, "abc", null));
+        handler.handleTransactionEventRequest(session, transaction(TransactionEventEnum.Started, "lost", null));
 
         handler.handleStatusNotificationRequest(session, occupied);
+
+        verify(listener).onStatusNotification(eq(session), argThat(StatusInfo::bare));
+    }
+
+    @Test
+    void anEndLeavesTheConnectorFinishingWhateverTheChargerSaysOfTheCar() {
+        for (ChargingStateEnum state : new ChargingStateEnum[] { null, ChargingStateEnum.SuspendedEV }) {
+            clearInvocations(listener);
+            TransactionEventRequest ended = transaction(TransactionEventEnum.Ended, "abc" + state, null);
+            ended.getTransactionInfo().setChargingState(state);
+
+            handler.handleTransactionEventRequest(session, ended);
+
+            verify(listener).onStatusNotification(session, new StatusInfo(1, ConnectorStatus.FINISHING, null));
+        }
+    }
+
+    @Test
+    void whatWasQueuedWhileOfflineDoesNotPassForTheStateNow() {
+        TransactionEventRequest update = transaction(TransactionEventEnum.Updated, "abc",
+                new SampledValue[] { new SampledValue(7000.0) });
+        update.getTransactionInfo().setChargingState(ChargingStateEnum.Charging);
+        update.setOffline(true);
+
+        handler.handleTransactionEventRequest(session, update);
+
+        verify(listener).onTransactionEvent(eq(session), any());
+        verify(listener, never()).onStatusNotification(any(), any());
+        verify(listener, never()).onMeterValues(any(), any());
+    }
+
+    @Test
+    void aStateQueuedOfflineHoldsForALiveEventThatDoesNotRepeatIt() {
+        TransactionEventRequest started = transaction(TransactionEventEnum.Started, "abc", null);
+        started.getTransactionInfo().setChargingState(ChargingStateEnum.Charging);
+        started.setOffline(true);
+        handler.handleTransactionEventRequest(session, started);
+
+        handler.handleTransactionEventRequest(session, transaction(TransactionEventEnum.Updated, "abc", null));
+
+        verify(listener).onStatusNotification(session, new StatusInfo(1, ConnectorStatus.CHARGING, null));
+    }
+
+    @Test
+    void aStartThatNamesNoEvseIsDeliveredOnceOneIsKnown() {
+        TransactionEventRequest started = transaction(TransactionEventEnum.Started, "abc", null);
+        started.setEvse(null);
+        TransactionEventRequest update = transaction(TransactionEventEnum.Updated, "abc", null);
+        update.setIdToken(null);
+
+        handler.handleTransactionEventRequest(session, started);
+        verify(listener, never()).onTransactionEvent(any(), any());
+        handler.handleTransactionEventRequest(session, update);
+
+        ArgumentCaptor<TransactionEvent> captor = ArgumentCaptor.forClass(TransactionEvent.class);
+        verify(listener, times(2)).onTransactionEvent(eq(session), captor.capture());
+        TransactionEvent start = captor.getAllValues().get(0);
+        assertEquals(TransactionEvent.Kind.STARTED, start.kind());
+        assertEquals(1, start.connectorId());
+        assertEquals("CARD1", start.idToken());
+        assertEquals(started.getTimestamp(), start.timestamp());
+        assertEquals(TransactionEvent.Kind.UPDATED, captor.getAllValues().get(1).kind());
+        assertEquals(start.transactionId(), captor.getAllValues().get(1).transactionId());
+    }
+
+    @Test
+    void anEventReadFromAReplacedSocketIsTakenWhenItIsSentAgain() {
+        UUID replacement = UUID.randomUUID();
+        handler.bindSession(session, "charger");
+        handler.bindSession(replacement, "charger");
+        handler.handleTransactionEventRequest(replacement, seq(TransactionEventEnum.Started, "abc", 0));
+        when(listener.onTransactionEvent(eq(session), any())).thenReturn(false);
+
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Ended, "abc", 1));
+        handler.handleTransactionEventRequest(replacement, seq(TransactionEventEnum.Ended, "abc", 1));
+
+        verify(listener).onTransactionEvent(eq(replacement),
+                argThat(event -> event.kind() == TransactionEvent.Kind.ENDED));
         verify(listener, never()).onStatusNotification(eq(session), any());
+    }
 
-        handler.handleTransactionEventRequest(session, transaction(TransactionEventEnum.Ended, "abc", null));
-        handler.handleStatusNotificationRequest(session, occupied);
+    @Test
+    void aStartRefusedForWantOfAnIdIsAcceptedWhenItIsSentAgain() {
+        when(listener.nextTransactionId()).thenReturn(0, 5);
 
-        ArgumentCaptor<StatusInfo> captor = ArgumentCaptor.forClass(StatusInfo.class);
-        verify(listener).onStatusNotification(eq(session), captor.capture());
-        assertEquals(1, captor.getValue().connectorId());
-        assertEquals(ConnectorStatus.PREPARING, captor.getValue().status());
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+
+        verify(listener).onTransactionEvent(eq(session), argThat(event -> event.transactionId() == 5));
+    }
+
+    @Test
+    void aTriggeredBootNotificationIsNoReboot() {
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+
+        handler.handleBootNotificationRequest(session,
+                new BootNotificationRequest(new ChargingStation("model", "vendor"), BootReasonEnum.Triggered));
+        handler.handleTransactionEventRequest(session, seq(TransactionEventEnum.Started, "abc", 0));
+
+        verify(listener).onTransactionEvent(any(), any());
+    }
+
+    @Test
+    void anyRequestShowsTheChargerIsAlive() {
+        handler.handleNotifyEventRequest(session, mock(NotifyEventRequest.class));
+        handler.handleAuthorizeRequest(session, new AuthorizeRequest(new IdToken("CARD1", IdTokenEnum.ISO14443)));
+
+        verify(listener, times(2)).onHeartbeat(session);
     }
 
     @Test

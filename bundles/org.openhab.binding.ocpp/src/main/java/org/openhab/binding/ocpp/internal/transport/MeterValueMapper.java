@@ -260,6 +260,7 @@ public final class MeterValueMapper {
             case "Percent":
                 return new QuantityType<>(parsed, Units.PERCENT);
             case "Hertz":
+            case "Hz":
                 return new QuantityType<>(parsed, Units.HERTZ);
             case "K":
                 return new QuantityType<>(parsed, Units.KELVIN);

@@ -452,12 +452,13 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     }
 
     @Override
-    public void onTransactionEvent(UUID session, TransactionEvent event) {
+    public boolean onTransactionEvent(UUID session, TransactionEvent event) {
         switch (event.kind()) {
             case STARTED -> onTransactionStarted(session, event);
             case ENDED -> onTransactionEnded(session, event);
             case UPDATED -> onTransactionUpdated(session, event);
         }
+        return sessionChargePoints.containsKey(session);
     }
 
     private void onTransactionStarted(UUID session, TransactionEvent event) {
@@ -501,6 +502,18 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
 
     private void onTransactionUpdated(UUID session, TransactionEvent event) {
         adoptToken(session, event);
+        String chargePointId = sessionChargePoints.get(session);
+        Integer connectorId = event.connectorId();
+        Integer stored = chargePointId == null || connectorId == null ? null
+                : openTransactionFor(chargePointId, connectorId);
+        // Ids only rise, so a lower one is an older transaction that never got its end.
+        if (chargePointId != null && connectorId != null && (stored == null || stored < event.transactionId())) {
+            if (stored != null) {
+                forgetTransaction(stored);
+            }
+            // Its start was never seen; stored now, it can still be placed and stopped after a restart.
+            rememberTransaction(event.transactionId(), chargePointId, connectorId, event.remoteId(), null);
+        }
         OcppChargePointHandler handler = resolve(session);
         if (handler != null) {
             handler.onTransactionUpdated(event);

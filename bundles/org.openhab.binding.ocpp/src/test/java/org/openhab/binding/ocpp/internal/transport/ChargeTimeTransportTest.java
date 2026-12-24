@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
@@ -115,7 +116,8 @@ class ChargeTimeTransportTest {
             }
 
             @Override
-            public void onTransactionEvent(UUID session, TransactionEvent event) {
+            public boolean onTransactionEvent(UUID session, TransactionEvent event) {
+                return true;
             }
 
             @Override
@@ -157,6 +159,11 @@ class ChargeTimeTransportTest {
     @Test
     void aChargerNegotiatingOcpp16IsStillAccepted() throws Exception {
         assertNegotiated("ocpp1.6", "ocpp1.6", OcppVersion.V1_6);
+    }
+
+    @Test
+    void aChargerOfferingBothVersionsIsPutOnOcpp16() throws Exception {
+        assertNegotiated("ocpp2.0.1,ocpp1.6", "ocpp1.6", OcppVersion.V1_6);
     }
 
     @Test
@@ -301,7 +308,8 @@ class ChargeTimeTransportTest {
         ChargeTimeTransport transport = new ChargeTimeTransport(listener(opened::countDown), 0, 30, "", "", "");
         int port = findFreePort();
         transport.start("127.0.0.1", port);
-        Draft_6455 draft = new Draft_6455(List.of(), List.<IProtocol> of(new Protocol(offered)));
+        Draft_6455 draft = new Draft_6455(List.of(),
+                Arrays.stream(offered.split(",")).<IProtocol> map(Protocol::new).toList());
         WebSocketClient client = new WebSocketClient(new URI("ws://127.0.0.1:" + port + "/charger"), draft) {
             @Override
             public void onOpen(@Nullable ServerHandshake handshake) {

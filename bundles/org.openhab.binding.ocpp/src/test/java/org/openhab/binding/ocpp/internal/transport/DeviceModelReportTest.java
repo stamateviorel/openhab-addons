@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.Optional;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -97,7 +98,19 @@ class DeviceModelReportTest {
         DeviceModelReport report = new DeviceModelReport();
         report.add(notifyReport(false, data("LocalAuthListCtrlr", "Enabled", "true", null)));
 
-        assertTrue(report.asConfigurationKeys().get("SupportedFeatureProfiles").contains("LocalAuthListManagement"));
+        assertEquals(Optional.of(true),
+                ChargerCapabilities.fromKeys(report.asConfigurationKeys()).supportsLocalAuthList());
+    }
+
+    @Test
+    void wordOnTheLocalListAloneSaysNothingAboutSmartCharging() {
+        DeviceModelReport report = new DeviceModelReport();
+        report.add(notifyReport(false, data("LocalAuthListCtrlr", "Available", "true", null),
+                data("SmartChargingCtrlr", "RateUnit", "A", null)));
+
+        ChargerCapabilities capabilities = ChargerCapabilities.fromKeys(report.asConfigurationKeys());
+        assertEquals(Optional.empty(), capabilities.supportsSmartCharging());
+        assertEquals(Optional.of(true), capabilities.supportsLocalAuthList());
     }
 
     @Test

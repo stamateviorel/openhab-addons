@@ -30,11 +30,13 @@ import eu.chargetime.ocpp.v201.model.messages.ClearChargingProfileResponse;
 import eu.chargetime.ocpp.v201.model.messages.ClearDisplayMessageRequest;
 import eu.chargetime.ocpp.v201.model.messages.DataTransferRequest;
 import eu.chargetime.ocpp.v201.model.messages.GetBaseReportRequest;
+import eu.chargetime.ocpp.v201.model.messages.GetBaseReportResponse;
 import eu.chargetime.ocpp.v201.model.messages.GetLocalListVersionRequest;
 import eu.chargetime.ocpp.v201.model.messages.GetLocalListVersionResponse;
 import eu.chargetime.ocpp.v201.model.messages.RequestStartTransactionRequest;
 import eu.chargetime.ocpp.v201.model.messages.RequestStartTransactionResponse;
 import eu.chargetime.ocpp.v201.model.messages.RequestStopTransactionRequest;
+import eu.chargetime.ocpp.v201.model.messages.RequestStopTransactionResponse;
 import eu.chargetime.ocpp.v201.model.messages.ResetRequest;
 import eu.chargetime.ocpp.v201.model.messages.ResetResponse;
 import eu.chargetime.ocpp.v201.model.messages.SendLocalListRequest;
@@ -48,6 +50,7 @@ import eu.chargetime.ocpp.v201.model.messages.SetVariablesResponse;
 import eu.chargetime.ocpp.v201.model.messages.TriggerMessageRequest;
 import eu.chargetime.ocpp.v201.model.messages.TriggerMessageResponse;
 import eu.chargetime.ocpp.v201.model.messages.UnlockConnectorRequest;
+import eu.chargetime.ocpp.v201.model.messages.UnlockConnectorResponse;
 import eu.chargetime.ocpp.v201.model.types.AuthorizationData;
 import eu.chargetime.ocpp.v201.model.types.AuthorizationStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.ChangeAvailabilityStatusEnum;
@@ -63,6 +66,7 @@ import eu.chargetime.ocpp.v201.model.types.ClearChargingProfileStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.Component;
 import eu.chargetime.ocpp.v201.model.types.DisplayMessageStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.EVSE;
+import eu.chargetime.ocpp.v201.model.types.GenericDeviceModelStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.IdToken;
 import eu.chargetime.ocpp.v201.model.types.IdTokenEnum;
 import eu.chargetime.ocpp.v201.model.types.IdTokenInfo;
@@ -81,6 +85,7 @@ import eu.chargetime.ocpp.v201.model.types.SetVariableData;
 import eu.chargetime.ocpp.v201.model.types.SetVariableResult;
 import eu.chargetime.ocpp.v201.model.types.SetVariableStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.TriggerMessageStatusEnum;
+import eu.chargetime.ocpp.v201.model.types.UnlockStatusEnum;
 import eu.chargetime.ocpp.v201.model.types.UpdateEnum;
 import eu.chargetime.ocpp.v201.model.types.Variable;
 
@@ -142,17 +147,28 @@ public class Ocpp201Commands implements OcppCommands {
 
     @Override
     public Request triggerStatusNotification(int connectorId) {
-        return trigger(MessageTriggerEnum.StatusNotification, connectorId);
+        // A station refuses this one without the connector within the EVSE.
+        return trigger(MessageTriggerEnum.StatusNotification, new EVSE(connectorId).withConnectorId(1));
     }
 
     @Override
     public Request triggerMeterValues(int connectorId) {
-        return trigger(MessageTriggerEnum.MeterValues, connectorId);
+        return trigger(MessageTriggerEnum.MeterValues, new EVSE(connectorId));
     }
 
-    private static Request trigger(MessageTriggerEnum message, int connectorId) {
+    @Override
+    public @Nullable Request triggerTransactionEvent(int connectorId) {
+        return trigger(MessageTriggerEnum.TransactionEvent, new EVSE(connectorId));
+    }
+
+    @Override
+    public boolean rebootEndsTransactions() {
+        return true;
+    }
+
+    private static Request trigger(MessageTriggerEnum message, EVSE evse) {
         TriggerMessageRequest request = new TriggerMessageRequest(message);
-        request.setEvse(new EVSE(connectorId));
+        request.setEvse(evse);
         return request;
     }
 
@@ -161,7 +177,7 @@ public class Ocpp201Commands implements OcppCommands {
             boolean txDefault, @Nullable Integer transactionId, @Nullable String remoteId) {
         // 2.0.1 rejects a TxProfile that does not carry the station's own transactionId.
         boolean useTxProfile = transactionId != null && !txDefault;
-        ChargingSchedulePeriod period = new ChargingSchedulePeriod(0, value);
+        ChargingSchedulePeriod period = new ChargingSchedulePeriod(0, ChargingProfileBuilder.wireLimit(value));
         if (numberPhases > 0) {
             period.setNumberPhases(numberPhases);
         }
@@ -243,7 +259,10 @@ public class Ocpp201Commands implements OcppCommands {
                 .map(entry -> new AuthorizationData(idTokenOf(entry.getKey(), entry.getValue()))
                         .withIdTokenInfo(new IdTokenInfo(AuthorizationStatusEnum.Accepted)))
                 .toArray(AuthorizationData[]::new);
-        request.setLocalAuthorizationList(entries);
+        // The field may not be empty; a full update without it is what clears the list.
+        if (entries.length > 0) {
+            request.setLocalAuthorizationList(entries);
+        }
         return request;
     }
 
@@ -325,6 +344,15 @@ public class Ocpp201Commands implements OcppCommands {
         }
         if (confirmation instanceof RequestStartTransactionResponse start) {
             return start.getStatus() == RequestStartStopStatusEnum.Accepted;
+        }
+        if (confirmation instanceof RequestStopTransactionResponse stop) {
+            return stop.getStatus() == RequestStartStopStatusEnum.Accepted;
+        }
+        if (confirmation instanceof UnlockConnectorResponse unlock) {
+            return unlock.getStatus() == UnlockStatusEnum.Unlocked;
+        }
+        if (confirmation instanceof GetBaseReportResponse report) {
+            return report.getStatus() == GenericDeviceModelStatusEnum.Accepted;
         }
         if (confirmation instanceof SendLocalListResponse list) {
             return list.getStatus() == SendLocalListStatusEnum.Accepted;
