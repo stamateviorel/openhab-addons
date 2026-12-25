@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -146,6 +148,14 @@ class OcppBootConfigTest {
         synchronized (sent) {
             return sent.stream().filter(r -> key.equals(r.getKey())).map(ChangeConfigurationRequest::getValue).toList();
         }
+    }
+
+    private static void awaitSize(List<?> list, int size) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 3000;
+        while (list.size() < size && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals(size, list.size());
     }
 
     private void awaitReady() throws InterruptedException {
@@ -581,7 +591,7 @@ class OcppBootConfigTest {
         verify(transport, timeout(3000)).send(any(),
                 eq(new ChangeConfigurationRequest("AuthorizeRemoteTxRequests", "false")));
         boot();
-        firstStep.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Rejected));
+        firstStep.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Accepted));
         verify(connector, timeout(3000).times(1)).requestStatus();
 
         for (int boot = 2; boot <= 4; boot++) {
@@ -591,6 +601,130 @@ class OcppBootConfigTest {
 
         verify(transport, after(1000).times(4)).send(any(),
                 eq(new ChangeConfigurationRequest("AuthorizeRemoteTxRequests", "false")));
+    }
+
+    @Test
+    void aBurstThatFailsAndIsOvertakenEveryTimeIsGivenUp() {
+        ChangeConfigurationRequest step = new ChangeConfigurationRequest("AuthorizeRemoteTxRequests", "false");
+        List<CompletableFuture<Confirmation>> answers = new CopyOnWriteArrayList<>();
+        when(transport.send(any(), any())).thenAnswer(invocation -> {
+            Request request = invocation.getArgument(1);
+            record(request);
+            if (request instanceof GetConfigurationRequest) {
+                return CompletableFuture.completedFuture(configurationAnswer(Map.of()));
+            }
+            CompletableFuture<Confirmation> answer = new CompletableFuture<>();
+            answers.add(answer);
+            return answer;
+        });
+
+        for (int boot = 1; boot <= 5; boot++) {
+            boot();
+            answers.forEach(
+                    answer -> answer.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Rejected)));
+            if (boot <= 3) {
+                verify(transport, timeout(3000).times(boot)).send(any(), eq(step));
+            }
+        }
+
+        // The fourth may have started before the third was counted.
+        verify(transport, after(500).atMost(4)).send(any(), eq(step));
+    }
+
+    @Test
+    void aBootConfigWriteStillQueuedWhenANewerBootArrivesIsNotSent() {
+        ChangeConfigurationRequest write = new ChangeConfigurationRequest("AuthorizeRemoteTxRequests", "false");
+        ChangeConfigurationRequest unrelated = new ChangeConfigurationRequest("Unrelated", "1");
+        CompletableFuture<Confirmation> firstRead = new CompletableFuture<>();
+        CompletableFuture<Confirmation> unrelatedAnswer = new CompletableFuture<>();
+        AtomicBoolean read = new AtomicBoolean();
+        when(transport.send(any(), any())).thenAnswer(invocation -> {
+            Request request = invocation.getArgument(1);
+            if (request instanceof GetConfigurationRequest) {
+                return read.compareAndSet(false, true) ? firstRead
+                        : CompletableFuture.completedFuture(configurationAnswer(Map.of()));
+            }
+            return unrelated.equals(request) ? unrelatedAnswer
+                    : CompletableFuture
+                            .completedFuture(new ChangeConfigurationConfirmation(ConfigurationStatus.Accepted));
+        });
+        boot();
+        verify(transport, timeout(3000)).send(any(), any(GetConfigurationRequest.class));
+        handler.send(unrelated);
+        firstRead.complete(configurationAnswer(Map.of()));
+        verify(transport, timeout(3000)).send(any(), eq(unrelated));
+
+        boot();
+        unrelatedAnswer.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Accepted));
+
+        verify(transport, timeout(3000)).send(any(), eq(write));
+        verify(transport, after(500).times(1)).send(any(), eq(write));
+    }
+
+    @Test
+    void anAnswerArrivingWhileANewerBootIsTakenInDoesNotBringTheNextWrite() {
+        serverConfig.extraConfig = List.of("VendorKey=42");
+        ChangeConfigurationRequest firstWrite = new ChangeConfigurationRequest("AuthorizeRemoteTxRequests", "false");
+        CompletableFuture<Confirmation> firstAnswer = new CompletableFuture<>();
+        when(transport.send(any(), eq(firstWrite))).thenReturn(firstAnswer);
+        OcppConnectorHandler connector = mock(OcppConnectorHandler.class);
+        handler.registerConnector(1, connector);
+        boot();
+        verify(transport, timeout(3000)).send(any(), eq(firstWrite));
+        doAnswer(invocation -> {
+            firstAnswer.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Accepted));
+            verify(transport, never()).send(any(), eq(new ChangeConfigurationRequest("VendorKey", "42")));
+            return null;
+        }).when(connector).onChargerBooted();
+
+        boot();
+
+        assertTrue(firstAnswer.isDone());
+    }
+
+    @Test
+    void theReconnectFallbackLeavesAnAcceptedBootAlone() {
+        boot();
+
+        handler.reconnectedWithoutBoot(session);
+
+        assertFalse(handler.isReady());
+        handler.onBootConfirmationSent(session);
+        verify(transport, timeout(3000)).send(any(), any(GetConfigurationRequest.class));
+        verify(transport, after(500).times(1)).send(any(), any(GetConfigurationRequest.class));
+    }
+
+    @Test
+    void aMeasurandNegotiationCutShortByABootDoesNotUseUpATry() throws InterruptedException {
+        String full = "Energy.Active.Import.Register,Power.Active.Import,Temperature";
+        String shorter = "Energy.Active.Import.Register,Power.Active.Import";
+        serverConfig.meterValuesData = full;
+        serverConfig.disableRemoteTxAuthorization = false;
+        ChangeConfigurationRequest first = new ChangeConfigurationRequest("MeterValuesSampledData", full);
+        List<CompletableFuture<Confirmation>> answers = new CopyOnWriteArrayList<>();
+        when(transport.send(any(), any())).thenAnswer(invocation -> {
+            Request request = invocation.getArgument(1);
+            if (request instanceof GetConfigurationRequest) {
+                return CompletableFuture.completedFuture(configurationAnswer(Map.of()));
+            }
+            if (first.equals(request)) {
+                CompletableFuture<Confirmation> answer = new CompletableFuture<>();
+                answers.add(answer);
+                return answer;
+            }
+            return CompletableFuture.completedFuture(new ChangeConfigurationConfirmation(ConfigurationStatus.Accepted));
+        });
+
+        for (int boot = 1; boot <= 5; boot++) {
+            boot();
+            answers.forEach(
+                    answer -> answer.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Rejected)));
+            awaitSize(answers, boot);
+        }
+        answers.forEach(answer -> answer.complete(new ChangeConfigurationConfirmation(ConfigurationStatus.Rejected)));
+
+        verify(transport, timeout(3000)).send(any(),
+                eq(new ChangeConfigurationRequest("MeterValuesSampledData", shorter)));
     }
 
     @Test

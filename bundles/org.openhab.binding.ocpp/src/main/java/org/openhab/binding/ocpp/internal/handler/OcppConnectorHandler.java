@@ -58,6 +58,7 @@ import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.ThingStatusInfo;
+import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.BaseThingHandler;
 import org.openhab.core.thing.binding.BridgeHandler;
 import org.openhab.core.thing.binding.builder.ChannelBuilder;
@@ -144,6 +145,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private final MeterValueMapper meterValues = new MeterValueMapper();
 
     private volatile int connectorId = 1;
+    private @Nullable ThingUID chargePointUID;
     private volatile boolean forceTxDefaultProfile;
     // The cap goes out as a ChargePointMaxProfile on connector 0 (profilePurpose), for chargers that store a
     // TxProfile/TxDefaultProfile and never apply it during a charge.
@@ -159,7 +161,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private volatile String remoteStartTag = "openhab";
     private volatile @Nullable String pendingStartTag;
     // The transaction a stop is still wanted for: one the charger could not be reached for goes out once it is back.
-    private volatile @Nullable PendingStop pendingStop;
+    private final AtomicReference<@Nullable PendingStop> pendingStop = new AtomicReference<>();
     private volatile int refreshInterval;
     private volatile boolean stuckStateRecovery;
     private volatile double nominalVoltage = 230.0;
@@ -285,15 +287,26 @@ public class OcppConnectorHandler extends BaseThingHandler {
         OcppChargePointHandler parent = chargePointHandler();
         long run;
         boolean hadTransaction;
+        boolean moved;
+        ThingUID bridgeUID = getThing().getBridgeUID();
         synchronized (published) {
             synchronized (lock) {
                 run = ++lifecycle;
                 disposed = false;
-                if (connectorId != config.connectorId) {
-                    // What the old connector was still owed does not go to the new one.
+                ThingUID previousUID = chargePointUID;
+                moved = previousUID != null && (connectorId != config.connectorId || !previousUID.equals(bridgeUID));
+                if (moved) {
+                    // Another outlet: neither what the old one was still owed nor what it was set to goes to it.
                     limitDeferred = false;
+                    currentLimitAmps = Double.NaN;
+                    powerLimitWatts = Double.NaN;
+                    numberPhasesRequested = 0;
+                    paused = false;
+                    lastWireUnit = null;
+                    pendingStop.set(null);
                 }
                 connectorId = config.connectorId;
+                chargePointUID = bridgeUID;
                 chargePointMax = PURPOSE_CHARGE_POINT_MAX.equalsIgnoreCase(config.profilePurpose.trim());
                 externalEnergyItem = config.externalEnergyItem;
                 externalMeterType = config.externalMeterType;
@@ -340,6 +353,15 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 chargePoint = parent;
             }
             published.clear();
+        }
+        if (moved) {
+            rememberPersistedStop(false);
+            for (String channel : List.of(CHANNEL_METER_START, CHANNEL_METER_STOP, CHANNEL_SESSION_ENERGY,
+                    CHANNEL_TIMESTAMP_START, CHANNEL_TIMESTAMP_STOP, CHANNEL_CHARGE_LIMIT, CHANNEL_POWER_LIMIT,
+                    CHANNEL_NUMBER_PHASES)) {
+                publish(run, channel, UnDefType.UNDEF);
+            }
+            publish(run, CHANNEL_PAUSE, OnOffType.OFF);
         }
         if (chargePointMax) {
             logger.info("Connector {} sends its charge cap as a ChargePointMaxProfile on connector 0", connectorId);
@@ -1394,7 +1416,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     private void remoteStart() {
-        pendingStop = null;
+        pendingStop.set(null);
         int run = abandonRemoteStart();
         String chosen = pendingStartTag;
         String tag = chosen != null ? chosen : remoteStartTag;
@@ -1469,20 +1491,20 @@ public class OcppConnectorHandler extends BaseThingHandler {
             logger.debug("No active transaction to stop on connector {}", connectorId);
             return;
         }
-        pendingStop = new PendingStop(open.id(), 0);
+        pendingStop.set(new PendingStop(open.id(), 0));
         sendPendingStop();
     }
 
     /** Names the transaction it was asked for, so it cannot stop a later one. */
     private void sendPendingStop() {
-        PendingStop wanted = pendingStop;
+        PendingStop wanted = pendingStop.get();
         OpenTransaction open = transaction;
         if (wanted == null || open == null || wanted.transactionId() != open.id()) {
             return;
         }
         long now = currentTimeMillis();
         if (wanted.isStale(now)) {
-            pendingStop = null;
+            pendingStop.compareAndSet(wanted, null);
             return;
         }
         if (!isReadyToSend()) {
@@ -1490,12 +1512,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         PendingStop sent = wanted.sentAt() == 0 ? new PendingStop(open.id(), now) : wanted;
-        pendingStop = sent;
+        if (!pendingStop.compareAndSet(wanted, sent)) {
+            return;
+        }
         OcppCommands commands = commands();
         dispatch(commands.remoteStop(open.id(), open.remoteId()), "RemoteStop").whenComplete((confirmation, ex) -> {
             // A refusal does not settle it: a charger still waiting for the id of its transaction knows none to stop.
-            if (ex == null && commands.isAccepted(confirmation) && sent.equals(pendingStop)) {
-                pendingStop = null;
+            if (ex == null && commands.isAccepted(confirmation)) {
+                pendingStop.compareAndSet(sent, null);
             }
         });
     }
@@ -1854,10 +1878,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
             OpenTransaction open = transaction;
             boolean repeated = open != null && open.isStartedBy(event);
             resend = closeSuperseded(transactionId, !repeated);
-            PendingStop stop = pendingStop;
+            PendingStop stop = pendingStop.get();
             if (repeated && open != null && stop != null && stop.transactionId() == open.id()
                     && open.id() != transactionId) {
-                pendingStop = new PendingStop(transactionId, stop.sentAt());
+                pendingStop.compareAndSet(stop, new PendingStop(transactionId, stop.sentAt()));
                 // Not at once: the charger learns this id from the answer to the start being handled here.
                 scheduler.schedule(this::sendPendingStop, REMOTE_START_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
             }

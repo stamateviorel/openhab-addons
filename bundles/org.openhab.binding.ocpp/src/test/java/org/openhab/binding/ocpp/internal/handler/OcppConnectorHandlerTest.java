@@ -1848,6 +1848,45 @@ class OcppConnectorHandlerTest {
     }
 
     @Test
+    void aMoveLeavesTheLimitAndPauseOfThePreviousConnectorBehind() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(6));
+        command(CHANNEL_PAUSE, OnOffType.ON);
+        clearInvocations(callback);
+
+        moveToConnector2();
+
+        assertChannel(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+        assertChannel(CHANNEL_PAUSE, OnOffType.OFF);
+        clearInvocations(chargePoint);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(16));
+        verify(chargePoint)
+                .send(argThat(r -> r instanceof SetChargingProfileRequest profile && profile.getConnectorId() == 2
+                        && profile.getCsChargingProfiles().getChargingSchedule().getChargingSchedulePeriod()[0]
+                                .getLimit() == 16.0));
+    }
+
+    @Test
+    void anotherChargePointIsAMoveAndAnotherSettingIsNot() {
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(6));
+        clearInvocations(callback);
+        handler.thingUpdated(thing);
+        verify(callback, never()).stateUpdated(new ChannelUID(THING_UID, CHANNEL_CHARGE_LIMIT), UnDefType.UNDEF);
+
+        Bridge other = mock(Bridge.class);
+        when(other.getHandler()).thenReturn(chargePoint);
+        ThingUID otherUID = new ThingUID(THING_TYPE_CHARGEPOINT, "server", "other");
+        when(callback.getBridge(otherUID)).thenReturn(other);
+        when(thing.getBridgeUID()).thenReturn(otherUID);
+        handler.thingUpdated(thing);
+
+        assertChannel(CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+    }
+
+    @Test
     void aReadingRoutedBeforeTheThingMovedToAnotherConnectorIsNotReplayedByARefresh() {
         handler.initialize();
         int oldConnector = 1;
