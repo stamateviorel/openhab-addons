@@ -13,6 +13,7 @@
 package org.openhab.binding.ocpp.internal.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -365,6 +366,8 @@ class OcppConnectorHandlerTest {
         when(chargePoint.isReady()).thenReturn(true);
         when(chargePoint.getCapabilities()).thenReturn(ChargerCapabilities.unknown());
         when(chargePoint.getChargePointId()).thenReturn("charger");
+        when(chargePoint.send(any(), any()))
+                .thenAnswer(invocation -> chargePoint.send((Request) invocation.getArgument(0)));
         when(chargePoint.send(any()))
                 .thenReturn(CompletableFuture.completedFuture(mock(eu.chargetime.ocpp.model.Confirmation.class)));
         Bridge bridge = mock(Bridge.class);
@@ -645,6 +648,11 @@ class OcppConnectorHandlerTest {
         when(chargePoint.commands()).thenReturn(new Ocpp16Commands());
         when(chargePoint.isReady()).thenReturn(true);
         when(chargePoint.getCapabilities()).thenReturn(ChargerCapabilities.unknown());
+        when(chargePoint.send(any(), any())).thenAnswer(invocation -> {
+            java.util.function.BooleanSupplier wanted = invocation.getArgument(1);
+            return wanted.getAsBoolean() ? chargePoint.send((Request) invocation.getArgument(0))
+                    : CompletableFuture.failedFuture(new IllegalStateException("withdrawn"));
+        });
         when(chargePoint.send(any())).thenAnswer(invocation -> {
             Request request = invocation.getArgument(0);
             if (request instanceof ClearChargingProfileRequest) {
@@ -2710,6 +2718,35 @@ class OcppConnectorHandlerTest {
         handler.onChargePointReady();
 
         verify(chargePoint, times(2)).send(argThat(OcppConnectorHandlerTest::isRemoteStop));
+    }
+
+    @Test
+    void aStopIsDatedAndCheckedWhenItLeavesTheQueue() {
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+        handler = new OcppConnectorHandler(thing) {
+            @Override
+            long currentTimeMillis() {
+                return now.get();
+            }
+        };
+        handler.setCallback(callback);
+        OcppChargePointHandler chargePoint = attachWithTransaction(7);
+        java.util.List<java.util.function.BooleanSupplier> queued = new java.util.ArrayList<>();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            queued.add(invocation.getArgument(1));
+            return CompletableFuture.failedFuture(new IllegalStateException("disconnected"));
+        }).when(chargePoint).send(any(), any());
+
+        command(CHANNEL_CHARGING, OnOffType.OFF);
+        now.addAndGet(OcppConnectorHandler.UNANSWERED_STOP_MILLIS + 1);
+        handler.onChargePointReady();
+        assertEquals(2, queued.size(), "one that never left the queue does not expire");
+        assertTrue(queued.get(1).getAsBoolean());
+
+        handler.onChargePointReady();
+        now.addAndGet(OcppConnectorHandler.UNANSWERED_STOP_MILLIS + 1);
+        assertEquals(3, queued.size());
+        assertFalse(queued.get(2).getAsBoolean(), "past its deadline while queued");
     }
 
     @Test

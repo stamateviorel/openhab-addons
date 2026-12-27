@@ -27,12 +27,13 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -91,12 +92,15 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         CompletableFuture<Confirmation> send();
     }
 
-    private record BootConfigRun(UUID session, int generation) {
+    record BootConfigRun(UUID session, int generation) {
     }
 
-    /** @param run the boot configuration the request belongs to, which a newer boot takes off the queue */
+    /**
+     * @param run the boot configuration the request belongs to, which a newer boot takes off the queue
+     * @param wanted asked once the request's turn comes, as it can be withdrawn while it waits
+     */
     private record PendingSend(UUID session, Request request, CompletableFuture<Confirmation> future,
-            @Nullable BootConfigRun run) {
+            @Nullable BootConfigRun run, @Nullable BooleanSupplier wanted) {
     }
 
     /** {@code poll} is typed non-null through a non-null element type, though an empty queue returns null. */
@@ -116,7 +120,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     private final Map<Integer, OcppConnectorHandler> connectors = new ConcurrentHashMap<>();
     // Transaction id to the connector id it runs on.
     private final Map<Integer, Integer> transactions = new ConcurrentHashMap<>();
-    private final ConcurrentLinkedQueue<PendingSend> pendingSends = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedDeque<PendingSend> pendingSends = new ConcurrentLinkedDeque<>();
     private final Object dispatchLock = new Object();
     private final Deque<PendingSend> outbound = new ArrayDeque<>();
     private boolean dispatching;
@@ -145,6 +149,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     private volatile @Nullable ScheduledFuture<?> statusFallbackTask;
     private volatile @Nullable ScheduledFuture<?> readyTask;
     private volatile boolean bootAccepted;
+    private volatile boolean awaitingBootAnswer;
     private volatile @Nullable String appliedConfigFingerprint;
     private volatile @Nullable String attemptedConfigFingerprint;
     private final AtomicInteger bootConfigAttempts = new AtomicInteger();
@@ -397,29 +402,34 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     }
 
     public CompletionStage<Confirmation> send(Request request) {
-        return send(request, null);
+        return send(request, null, null);
     }
 
-    private CompletionStage<Confirmation> send(Request request, @Nullable BootConfigRun run) {
+    /** @param wanted must not block or take a lock: it runs while the queue is held */
+    CompletionStage<Confirmation> send(Request request, BooleanSupplier wanted) {
+        return send(request, null, wanted);
+    }
+
+    private CompletionStage<Confirmation> send(Request request, BootConfigRun run) {
+        return send(request, run, null);
+    }
+
+    private CompletionStage<Confirmation> send(Request request, @Nullable BootConfigRun run,
+            @Nullable BooleanSupplier wanted) {
         UUID localSession = session;
         if (localSession == null) {
             return CompletableFuture
                     .failedFuture(new IllegalStateException("Charger " + chargePointId + " is offline"));
         }
         CompletableFuture<Confirmation> future = new CompletableFuture<>();
-        PendingSend pending = new PendingSend(localSession, request, future, run);
+        PendingSend pending = new PendingSend(localSession, request, future, run, wanted);
         if (!operational) {
             if (pendingSends.size() >= PENDING_SEND_LIMIT) {
                 return CompletableFuture.failedFuture(
                         new IllegalStateException("Charger " + chargePointId + " not ready and its queue is full"));
             }
             pendingSends.add(pending);
-            scheduler.schedule(() -> {
-                if (pendingSends.remove(pending)) {
-                    future.completeExceptionally(new TimeoutException("Charger " + chargePointId
-                            + " did not become ready within " + PENDING_SEND_TIMEOUT_SECONDS + "s"));
-                }
-            }, PENDING_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            expireWhenNeverReady(pending);
             if (session == null) {
                 if (pendingSends.remove(pending)) {
                     future.completeExceptionally(
@@ -434,14 +444,24 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         return future;
     }
 
-    CompletionStage<Confirmation> sendNow(Request request) {
+    private void expireWhenNeverReady(PendingSend pending) {
+        scheduler.schedule(() -> {
+            if (pendingSends.remove(pending)) {
+                pending.future().completeExceptionally(new TimeoutException("Charger " + chargePointId
+                        + " did not become ready within " + PENDING_SEND_TIMEOUT_SECONDS + "s"));
+            }
+        }, PENDING_SEND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** Sends before the charger counts as ready, unless a newer boot than {@code run} arrives first. */
+    CompletionStage<Confirmation> sendNow(Request request, BootConfigRun run) {
         UUID localSession = session;
         if (localSession == null) {
             return CompletableFuture
                     .failedFuture(new IllegalStateException("Charger " + chargePointId + " is offline"));
         }
         CompletableFuture<Confirmation> future = new CompletableFuture<>();
-        enqueue(new PendingSend(localSession, request, future, null));
+        enqueue(new PendingSend(localSession, request, future, run, null));
         return future;
     }
 
@@ -476,6 +496,8 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             PendingSend next;
             boolean superseded;
             boolean overtaken;
+            boolean withdrawn;
+            List<PendingSend> held = List.of();
             synchronized (dispatchLock) {
                 if (epoch != dispatchEpoch) {
                     return;
@@ -489,9 +511,20 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
                 superseded = localSession == null || !next.session().equals(localSession);
                 BootConfigRun run = next.run();
                 overtaken = run != null && !isCurrent(run);
-                if (!superseded && !overtaken) {
+                BooleanSupplier wanted = next.wanted();
+                if (!superseded && run == null && !operational) {
+                    held = holdBack(next);
+                }
+                withdrawn = held.isEmpty() && !superseded && !overtaken && wanted != null && !wanted.getAsBoolean();
+                if (held.isEmpty() && !superseded && !overtaken && !withdrawn) {
                     inFlight = next;
                 }
+            }
+            if (!held.isEmpty()) {
+                held.forEach(this::expireWhenNeverReady);
+                // The boot may have been answered since, and then nobody else empties the queue.
+                flushPendingSends(next.session());
+                continue;
             }
             if (superseded) {
                 next.future().completeExceptionally(
@@ -500,6 +533,11 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             }
             if (overtaken) {
                 next.future().completeExceptionally(new CancellationException("a newer boot replaced the request"));
+                continue;
+            }
+            if (withdrawn) {
+                next.future().completeExceptionally(
+                        new IllegalStateException("the request was withdrawn before it was sent"));
                 continue;
             }
             PendingSend current = next;
@@ -525,6 +563,21 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         }
     }
 
+    /**
+     * Takes what a boot overtook back off the outbound queue, ahead of anything asked for since, so that an older
+     * limit does not end up overriding a newer one. Called with the dispatch lock held.
+     */
+    private List<PendingSend> holdBack(PendingSend first) {
+        List<PendingSend> held = new ArrayList<>();
+        held.add(first);
+        outbound.stream().filter(pending -> pending.run() == null).forEach(held::add);
+        outbound.removeIf(pending -> pending.run() == null);
+        for (int i = held.size() - 1; i >= 0; i--) {
+            pendingSends.addFirst(held.get(i));
+        }
+        return held;
+    }
+
     private CompletionStage<Confirmation> transmit(UUID localSession, Request request) {
         OcppServerBridgeHandler serverHandler = server;
         OcppTransport transport = serverHandler != null ? serverHandler.getTransport() : null;
@@ -542,19 +595,40 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     }
 
     private void becomeReady(UUID expectedSession) {
+        becomeReady(expectedSession, null);
+    }
+
+    /**
+     * @param run the boot configuration this readiness belongs to, or null when it holds for whichever is current
+     * @return false when a newer boot or session has taken over from {@code run}
+     */
+    boolean becomeReady(UUID expectedSession, @Nullable BootConfigRun run) {
         synchronized (stateLock) {
-            if (!expectedSession.equals(session) || operational) {
-                return;
+            if (!expectedSession.equals(session) || (run != null && !isCurrent(run))) {
+                return false;
+            }
+            if (operational) {
+                return true;
             }
             operational = true;
         }
-        PendingSend pending;
-        while (expectedSession.equals(session) && (pending = poll(pendingSends)) != null) {
-            enqueue(pending);
-        }
-        if (expectedSession.equals(session)) {
+        flushPendingSends(expectedSession);
+        if (isReadyOn(expectedSession)) {
             connectors.values().forEach(OcppConnectorHandler::onChargePointReady);
         }
+        return true;
+    }
+
+    private void flushPendingSends(UUID expectedSession) {
+        PendingSend pending;
+        // A boot arriving meanwhile shuts the queue again; what is left waits for its answer.
+        while (isReadyOn(expectedSession) && (pending = poll(pendingSends)) != null) {
+            enqueue(pending);
+        }
+    }
+
+    private boolean isReadyOn(UUID expectedSession) {
+        return operational && expectedSession.equals(session);
     }
 
     private void failPendingSends() {
@@ -593,39 +667,43 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     public void onConnected(UUID session, OcppVersion version) {
         synchronized (stateLock) {
             bootAccepted = false;
+            awaitingBootAnswer = false;
             operational = false;
             this.session = session;
             this.version = version;
+            cancel(readyTask);
+            readyTask = null;
         }
         failPendingSends();
-        cancel(readyTask);
-        readyTask = null;
         logger.debug("Charge point {} online on session {}", chargePointId, session);
         updateStatus(ThingStatus.ONLINE);
         updateState(CHANNEL_CONNECTED, OnOffType.ON);
         recordActivity();
         // OCPP 1.6 forbids any request before the BootNotification is accepted.
-        cancel(statusFallbackTask);
-        UUID connectedSession = session;
-        statusFallbackTask = scheduler.schedule(() -> reconnectedWithoutBoot(connectedSession), STATUS_FALLBACK_SECONDS,
-                TimeUnit.SECONDS);
+        synchronized (stateLock) {
+            if (session.equals(this.session)) {
+                cancel(statusFallbackTask);
+                statusFallbackTask = scheduler.schedule(() -> reconnectedWithoutBoot(session), STATUS_FALLBACK_SECONDS,
+                        TimeUnit.SECONDS);
+            }
+        }
     }
 
     private void requestConnectorStatuses() {
         for (OcppConnectorHandler connector : connectors.values()) {
             connector.requestStatus();
         }
-        triggerUndiscoveredConnectors(false);
+        triggerUndiscoveredConnectors(null);
     }
 
-    private void requestConnectorStatusesNow() {
+    private void requestConnectorStatusesNow(BootConfigRun run) {
         for (OcppConnectorHandler connector : connectors.values()) {
-            connector.requestStatusNow();
+            connector.requestStatusNow(run);
         }
-        triggerUndiscoveredConnectors(true);
+        triggerUndiscoveredConnectors(run);
     }
 
-    private void triggerUndiscoveredConnectors(boolean bypassReadiness) {
+    private void triggerUndiscoveredConnectors(@Nullable BootConfigRun beforeReady) {
         int count = capabilities.numberOfConnectors().orElse(0);
         for (int id = 1; id <= count; id++) {
             if (connectors.containsKey(id)) {
@@ -633,7 +711,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             }
             int connectorId = id;
             Request request = commands().triggerStatusNotification(connectorId);
-            CompletionStage<Confirmation> result = bypassReadiness ? sendNow(request) : send(request);
+            CompletionStage<Confirmation> result = beforeReady != null ? sendNow(request, beforeReady) : send(request);
             result.whenComplete((confirmation, ex) -> {
                 if (ex != null) {
                     logger.debug("TriggerMessage[StatusNotification] for undiscovered connector {} on {} failed: {}",
@@ -650,8 +728,9 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             }
             session = null;
             operational = false;
+            // Not after the lock, where a session that connects meanwhile would lose the work it just scheduled.
+            cancelScheduledWork();
         }
-        cancelScheduledWork();
         failPendingSends();
         updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
                 "@text/offline.communication-error.charger-disconnected");
@@ -664,11 +743,16 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         synchronized (stateLock) {
             // From here on an earlier run is overtaken, before anything below gives it time for another write.
             bootAccepted = true;
+            awaitingBootAnswer = true;
+            operational = false;
             generation = bootConfigGeneration.incrementAndGet();
             bootSession = session;
+            cancel(statusFallbackTask);
+            statusFallbackTask = null;
+            if (bootSession != null) {
+                armReadyBackstop(new BootConfigRun(bootSession, generation));
+            }
         }
-        cancel(statusFallbackTask);
-        statusFallbackTask = null;
         setProperty(Thing.PROPERTY_VENDOR, boot.vendor());
         setProperty(Thing.PROPERTY_MODEL_ID, boot.model());
         setProperty(Thing.PROPERTY_FIRMWARE_VERSION, boot.firmwareVersion());
@@ -680,9 +764,6 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (bootSession == null) {
             return;
         }
-        cancel(readyTask);
-        readyTask = scheduler.schedule(() -> becomeReady(bootSession), BOOT_READY_BACKSTOP_MILLIS,
-                TimeUnit.MILLISECONDS);
         scheduleBootConfig(new BootConfigRun(bootSession, generation));
     }
 
@@ -827,9 +908,21 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     }
 
     private void scheduleBootConfig(BootConfigRun run) {
-        cancel(bootConfigTask);
-        bootConfigTask = scheduler.schedule(() -> runBootConfig(run), Math.max(0, configSettleSeconds),
-                TimeUnit.SECONDS);
+        synchronized (stateLock) {
+            if (!isCurrent(run)) {
+                return; // the tasks are the newer boot's by now
+            }
+            armReadyBackstop(run);
+            cancel(bootConfigTask);
+            bootConfigTask = scheduler.schedule(() -> runBootConfig(run), Math.max(0, configSettleSeconds),
+                    TimeUnit.SECONDS);
+        }
+    }
+
+    private void armReadyBackstop(BootConfigRun run) {
+        cancel(readyTask);
+        readyTask = scheduler.schedule(() -> becomeReady(run.session(), run), BOOT_READY_BACKSTOP_MILLIS,
+                TimeUnit.MILLISECONDS);
     }
 
     private void runBootConfig(BootConfigRun run) {
@@ -897,9 +990,11 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             run = new BootConfigRun(connectedSession, bootConfigGeneration.incrementAndGet());
         }
         logger.debug("Charge point {} reconnected without booting; treating it as ready", chargePointId);
-        becomeReady(connectedSession);
+        if (!becomeReady(connectedSession, run)) {
+            return;
+        }
         readCapabilities(run);
-        requestConnectorStatusesNow();
+        requestConnectorStatusesNow(run);
     }
 
     /** @return whether the charger reported its configuration; what it reported before a reboot is not reused */
@@ -1224,10 +1319,22 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (!operational) {
             UUID currentSession = session;
             if (currentSession != null) {
-                scheduler.execute(() -> becomeReady(currentSession));
+                scheduler.execute(() -> readyUnlessBooting(currentSession));
             }
         }
         recordActivity();
+    }
+
+    /** A message says nothing about a boot that is still to be answered. */
+    private void readyUnlessBooting(UUID currentSession) {
+        BootConfigRun run;
+        synchronized (stateLock) {
+            if (awaitingBootAnswer) {
+                return;
+            }
+            run = new BootConfigRun(currentSession, bootConfigGeneration.get());
+        }
+        becomeReady(currentSession, run);
     }
 
     private void recordActivity() {

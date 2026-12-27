@@ -97,6 +97,11 @@ class OcppConnectorOn201Test {
         when(chargePoint.tokenTypeOf(any())).thenReturn(TokenType.UNKNOWN);
         // Mockito answers 0 for an Integer, which would read as a recovered transaction.
         when(chargePoint.recoverTransactionId(anyInt())).thenReturn(null);
+        when(chargePoint.send(any(), any())).thenAnswer(invocation -> {
+            java.util.function.BooleanSupplier wanted = invocation.getArgument(1);
+            return wanted.getAsBoolean() ? chargePoint.send((Request) invocation.getArgument(0))
+                    : CompletableFuture.failedFuture(new IllegalStateException("withdrawn"));
+        });
         when(chargePoint.send(any())).thenAnswer(invocation -> CompletableFuture
                 .completedFuture(invocation.getArgument(0) instanceof SetChargingProfileRequest
                         ? new SetChargingProfileResponse(ChargingProfileStatusEnum.Accepted)

@@ -251,8 +251,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    /** {@code sentAt} is 0 until it was sent once; from then on it is only worth repeating for a while. */
-    private record PendingStop(int transactionId, long sentAt) {
+    /** Compared by identity: a stop given again after a start is another one. */
+    private static final class PendingStop {
+        private final int transactionId;
+        /** 0 until it first left the queue; from then on it is only worth repeating for a while. */
+        private volatile long sentAt;
+
+        PendingStop(int transactionId, long sentAt) {
+            this.transactionId = transactionId;
+            this.sentAt = sentAt;
+        }
 
         boolean isStale(long now) {
             return sentAt != 0 && now - sentAt > UNANSWERED_STOP_MILLIS;
@@ -1499,11 +1507,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private void sendPendingStop() {
         PendingStop wanted = pendingStop.get();
         OpenTransaction open = transaction;
-        if (wanted == null || open == null || wanted.transactionId() != open.id()) {
+        if (wanted == null || open == null || wanted.transactionId != open.id()) {
             return;
         }
-        long now = currentTimeMillis();
-        if (wanted.isStale(now)) {
+        if (wanted.isStale(currentTimeMillis())) {
             pendingStop.compareAndSet(wanted, null);
             return;
         }
@@ -1511,17 +1518,28 @@ public class OcppConnectorHandler extends BaseThingHandler {
             logger.debug("RemoteStop on connector {} waits for the charge point", connectorId);
             return;
         }
-        PendingStop sent = wanted.sentAt() == 0 ? new PendingStop(open.id(), now) : wanted;
-        if (!pendingStop.compareAndSet(wanted, sent)) {
-            return;
-        }
         OcppCommands commands = commands();
-        dispatch(commands.remoteStop(open.id(), open.remoteId()), "RemoteStop").whenComplete((confirmation, ex) -> {
-            // A refusal does not settle it: a charger still waiting for the id of its transaction knows none to stop.
-            if (ex == null && commands.isAccepted(confirmation)) {
-                pendingStop.compareAndSet(sent, null);
-            }
-        });
+        dispatch(commands.remoteStop(open.id(), open.remoteId()), "RemoteStop", () -> takeOffQueue(wanted))
+                .whenComplete((confirmation, ex) -> {
+                    // A refusal does not settle it: a charger still waiting for the id of its transaction knows none
+                    // to stop.
+                    if (ex == null && commands.isAccepted(confirmation)) {
+                        pendingStop.compareAndSet(wanted, null);
+                    }
+                });
+    }
+
+    /** @return whether the stop is still to be sent now that its turn has come */
+    private boolean takeOffQueue(PendingStop stop) {
+        OpenTransaction open = transaction;
+        long now = currentTimeMillis();
+        if (!stop.equals(pendingStop.get()) || open == null || stop.transactionId != open.id() || stop.isStale(now)) {
+            return false;
+        }
+        if (stop.sentAt == 0) {
+            stop.sentAt = now;
+        }
+        return true;
     }
 
     long currentTimeMillis() {
@@ -1593,30 +1611,31 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     public void requestStatus() {
-        sendStatusRequest(false);
+        sendStatusRequest(null);
     }
 
-    public void requestStatusNow() {
-        sendStatusRequest(true);
+    void requestStatusNow(OcppChargePointHandler.BootConfigRun run) {
+        sendStatusRequest(run);
     }
 
-    private void sendStatusRequest(boolean bypassReadiness) {
+    private void sendStatusRequest(OcppChargePointHandler.@Nullable BootConfigRun beforeReady) {
         OcppChargePointHandler cp = chargePoint;
         if (cp == null) {
             return;
         }
         OcppCommands commands = cp.commands();
-        trigger(cp, commands.triggerStatusNotification(connectorId), "StatusNotification", bypassReadiness);
+        trigger(cp, commands.triggerStatusNotification(connectorId), "StatusNotification", beforeReady);
         eu.chargetime.ocpp.model.Request event = transaction == null ? null
                 : commands.triggerTransactionEvent(connectorId);
         if (event != null) {
-            trigger(cp, event, "TransactionEvent", bypassReadiness);
+            trigger(cp, event, "TransactionEvent", beforeReady);
         }
     }
 
     private void trigger(OcppChargePointHandler cp, eu.chargetime.ocpp.model.Request request, String what,
-            boolean bypassReadiness) {
-        CompletionStage<eu.chargetime.ocpp.model.Confirmation> result = bypassReadiness ? cp.sendNow(request)
+            OcppChargePointHandler.@Nullable BootConfigRun beforeReady) {
+        CompletionStage<eu.chargetime.ocpp.model.Confirmation> result = beforeReady != null
+                ? cp.sendNow(request, beforeReady)
                 : cp.send(request);
         result.whenComplete((confirmation, ex) -> {
             if (ex != null) {
@@ -1635,12 +1654,17 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     private CompletionStage<eu.chargetime.ocpp.model.Confirmation> dispatch(eu.chargetime.ocpp.model.Request request,
             String name) {
+        return dispatch(request, name, null);
+    }
+
+    private CompletionStage<eu.chargetime.ocpp.model.Confirmation> dispatch(eu.chargetime.ocpp.model.Request request,
+            String name, @Nullable BooleanSupplier wanted) {
         OcppChargePointHandler cp = chargePoint;
         if (cp == null) {
             logger.debug("Cannot send {} — connector {} has no charge point", name, connectorId);
             return CompletableFuture.failedFuture(new IllegalStateException("no charge point"));
         }
-        return cp.send(request).whenComplete((confirmation, ex) -> {
+        return (wanted == null ? cp.send(request) : cp.send(request, wanted)).whenComplete((confirmation, ex) -> {
             if (ex != null) {
                 Throwable unwrapped = ex.getCause();
                 Throwable cause = ex instanceof CompletionException && unwrapped != null ? unwrapped : ex;
@@ -1879,9 +1903,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
             boolean repeated = open != null && open.isStartedBy(event);
             resend = closeSuperseded(transactionId, !repeated);
             PendingStop stop = pendingStop.get();
-            if (repeated && open != null && stop != null && stop.transactionId() == open.id()
+            if (repeated && open != null && stop != null && stop.transactionId == open.id()
                     && open.id() != transactionId) {
-                pendingStop.compareAndSet(stop, new PendingStop(transactionId, stop.sentAt()));
+                pendingStop.compareAndSet(stop, new PendingStop(transactionId, stop.sentAt));
                 // Not at once: the charger learns this id from the answer to the start being handled here.
                 scheduler.schedule(this::sendPendingStop, REMOTE_START_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
             }
