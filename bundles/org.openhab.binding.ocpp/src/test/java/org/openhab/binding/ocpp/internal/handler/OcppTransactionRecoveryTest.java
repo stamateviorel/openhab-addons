@@ -169,7 +169,7 @@ class OcppTransactionRecoveryTest {
     @Test
     void aThingMovedToAnotherConnectorGetsNoMessageForTheOldOne() {
         OcppConnectorHandler connector = mock(OcppConnectorHandler.class);
-        when(connector.runServing(1)).thenReturn(OcppConnectorHandler.NOT_SERVING);
+        when(connector.outletServing(1, handler)).thenReturn(OcppConnectorHandler.NOT_SERVING);
         handler.registerConnector(1, connector);
         when(server.transactionConnector(100, "charger")).thenReturn(1);
 

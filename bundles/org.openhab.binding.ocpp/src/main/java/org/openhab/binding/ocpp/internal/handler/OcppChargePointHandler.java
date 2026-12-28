@@ -60,6 +60,7 @@ import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.ThingStatusInfo;
+import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.BaseBridgeHandler;
 import org.openhab.core.thing.binding.BridgeHandler;
 import org.openhab.core.types.Command;
@@ -118,6 +119,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
 
     private final Logger logger = LoggerFactory.getLogger(OcppChargePointHandler.class);
     private final Map<Integer, OcppConnectorHandler> connectors = new ConcurrentHashMap<>();
+    private final Map<Integer, DefaultProfile> defaultProfiles = new ConcurrentHashMap<>();
     // Transaction id to the connector id it runs on.
     private final Map<Integer, Integer> transactions = new ConcurrentHashMap<>();
     private final ConcurrentLinkedDeque<PendingSend> pendingSends = new ConcurrentLinkedDeque<>();
@@ -374,6 +376,19 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
 
     public void unregisterConnector(int connectorId, OcppConnectorHandler connector) {
         connectors.remove(connectorId, connector);
+    }
+
+    private record DefaultProfile(ThingUID writer, boolean stop) {
+    }
+
+    void defaultProfileWritten(int connectorId, ThingUID connector, boolean stop) {
+        defaultProfiles.put(connectorId, new DefaultProfile(connector, stop));
+    }
+
+    /** @return whether another Thing wrote the default profile of {@code connectorId} last, and it was no stop */
+    boolean holdsLimitOfAnother(int connectorId, ThingUID connector) {
+        DefaultProfile last = defaultProfiles.get(connectorId);
+        return last != null && !last.stop() && !last.writer().equals(connector);
     }
 
     /**
@@ -780,7 +795,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         }
         Route route = route(connectorId);
         if (route != null) {
-            route.connector().onStatusNotification(route.connectorId(), status);
+            route.connector().onStatusNotification(route.outlet(), status);
         } else if (!connectors.containsKey(connectorId)) {
             OcppServerBridgeHandler serverHandler = server;
             if (serverHandler != null) {
@@ -797,13 +812,13 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         }
         Route route = route(connectorId);
         if (route != null) {
-            route.connector().onMeterValues(route.connectorId(), sample);
+            route.connector().onMeterValues(route.outlet(), sample);
         } else {
             logger.debug("MeterValues for {} connector {} with no matching thing", chargePointId, connectorId);
         }
     }
 
-    private record Route(OcppConnectorHandler connector, int connectorId) {
+    private record Route(OcppConnectorHandler connector, int outlet) {
     }
 
     /** The handler applies the message only if it still serves the connector when it arrives. */
@@ -812,13 +827,13 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (connector == null) {
             return null;
         }
-        long run = connector.runServing(connectorId);
-        if (run == OcppConnectorHandler.NOT_SERVING) {
+        int outlet = connector.outletServing(connectorId, this);
+        if (outlet == OcppConnectorHandler.NOT_SERVING) {
             logger.debug("Dropped a message for {} connector {}: its thing moved to another connector", chargePointId,
                     connectorId);
             return null;
         }
-        return new Route(connector, connectorId);
+        return new Route(connector, outlet);
     }
 
     public void onHeartbeat() {
@@ -842,7 +857,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (route != null) {
             transactions.values().remove(connectorId);
             transactions.put(transactionId, connectorId);
-            route.connector().onTransactionStarted(route.connectorId(), event);
+            route.connector().onTransactionStarted(route.outlet(), event);
         }
     }
 
@@ -860,7 +875,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             transactions.values().remove(connectorId);
             transactions.put(transactionId, connectorId);
         }
-        route.connector().onTransactionUpdated(route.connectorId(), event);
+        route.connector().onTransactionUpdated(route.outlet(), event);
     }
 
     public void onTransactionEnded(TransactionEvent event) {
@@ -880,7 +895,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         }
         Route route = route(connectorId);
         if (route != null) {
-            route.connector().onTransactionEnded(route.connectorId(), event);
+            route.connector().onTransactionEnded(route.outlet(), event);
         }
     }
 

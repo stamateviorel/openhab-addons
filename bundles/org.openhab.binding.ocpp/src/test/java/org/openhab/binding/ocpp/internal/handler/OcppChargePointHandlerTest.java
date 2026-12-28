@@ -129,17 +129,33 @@ class OcppChargePointHandlerTest {
     }
 
     @Test
-    void aMessageNamesTheConnectorItWasRoutedFor() {
+    void aMessageNamesTheOutletItWasRoutedFor() {
+        when(connector2.outletServing(2, handler)).thenReturn(5);
         handler.onStatusNotification(Ocpp16Events.toStatusInfo(
                 new StatusNotificationRequest(2, ChargePointErrorCode.NoError, ChargePointStatus.Charging)));
         handler.onMeterValues(Ocpp16Events.toMeterSample(new MeterValuesRequest(2)));
         handler.onTransactionStarted(started(2, 5));
         handler.onTransactionEnded(ended(5));
 
-        verify(connector2).onStatusNotification(eq(2), any());
-        verify(connector2).onMeterValues(eq(2), any());
-        verify(connector2).onTransactionStarted(eq(2), any());
-        verify(connector2).onTransactionEnded(eq(2), any());
+        verify(connector2).onStatusNotification(eq(5), any());
+        verify(connector2).onMeterValues(eq(5), any());
+        verify(connector2).onTransactionStarted(eq(5), any());
+        verify(connector2).onTransactionEnded(eq(5), any());
+    }
+
+    @Test
+    void theLastWriterOfADefaultProfileIsKeptPerConnector() {
+        ThingUID one = new ThingUID("ocpp:connector:server:charger:one");
+        ThingUID two = new ThingUID("ocpp:connector:server:charger:two");
+        assertFalse(handler.holdsLimitOfAnother(1, one));
+
+        handler.defaultProfileWritten(1, two, false);
+
+        assertTrue(handler.holdsLimitOfAnother(1, one));
+        assertFalse(handler.holdsLimitOfAnother(1, two));
+        assertFalse(handler.holdsLimitOfAnother(2, one));
+        handler.defaultProfileWritten(1, two, true);
+        assertFalse(handler.holdsLimitOfAnother(1, one));
     }
 
     @Test
