@@ -99,6 +99,11 @@ class OcppConnectorReadinessTest {
         when(parent.getCapabilities()).thenReturn(ChargerCapabilities.unknown());
         // A bare mock answers 0 for an Integer, which would recover a transaction 0 on every connector.
         when(parent.recoverTransactionId(anyInt())).thenReturn(null);
+        when(parent.send(any(), any())).thenAnswer(invocation -> {
+            java.util.function.BooleanSupplier wanted = invocation.getArgument(1);
+            return wanted.getAsBoolean() ? parent.send((Request) invocation.getArgument(0))
+                    : CompletableFuture.failedFuture(new IllegalStateException("withdrawn"));
+        });
         when(parent.send(any())).thenReturn(
                 CompletableFuture.completedFuture(new SetChargingProfileConfirmation(ChargingProfileStatus.Accepted)));
 

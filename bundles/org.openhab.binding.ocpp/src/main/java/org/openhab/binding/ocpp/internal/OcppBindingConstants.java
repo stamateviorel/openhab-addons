@@ -112,7 +112,7 @@ public class OcppBindingConstants {
     public static final String PROPERTY_UNIQUE_ID = "uniqueId";
     public static final String PROPERTY_SEEN_ON = "seenOn";
     public static final String PROPERTY_SEEN_AT = "seenAt";
-    /** Set while this binding has left a 0 A stop in the charger's own persistent default profile. */
+    /** The outlets, comma separated, in whose persistent default profile this Thing has left a 0 A stop. */
     public static final String PROPERTY_PERSISTED_STOP = "persistedStop";
 
     public static String uniqueConnectorId(String chargePointId, int connectorId) {

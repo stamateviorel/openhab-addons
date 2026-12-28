@@ -16,6 +16,7 @@ import static org.openhab.binding.ocpp.internal.OcppBindingConstants.*;
 
 import java.time.ZonedDateTime;
 import java.util.EnumSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -213,6 +214,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private final Object lock = new Object();
     private final Map<String, State> published = new ConcurrentHashMap<>();
     private volatile long lifecycle;
+    // Unlike lifecycle only raised when the Thing moves to another outlet, so a command survives any other edit.
+    private volatile int outletGeneration;
+    // Also kept here, as a Thing edited in a file comes back without its properties.
+    private volatile Set<String> stopOutlets = Set.of();
     // Set between dispose() and the next initialize(), so nothing routed then lands in either run.
     private volatile boolean disposed;
     // The last transaction a stop closed, so a recovery that read the store before its release does not reopen it.
@@ -268,10 +273,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
     }
 
     /** Everything a profile goes out with is taken under the lock, so a re-initialise cannot redirect it. */
-    private record ProfileClaim(long lifecycle, long generation, int connectorId, @Nullable Integer transactionId,
-            @Nullable String remoteTransactionId, boolean forceTxDefault, boolean chargePointMax,
-            ChargingRateUnitType wireUnit, double wireValue, double limitAmps, double limitWatts, boolean powerSourced,
-            @Nullable Integer numberPhases, boolean paused) {
+    private record ProfileClaim(long lifecycle, long generation, int outletGeneration, String outlet, int connectorId,
+            @Nullable Integer transactionId, @Nullable String remoteTransactionId, boolean forceTxDefault,
+            boolean chargePointMax, ChargingRateUnitType wireUnit, double wireValue, double limitAmps,
+            double limitWatts, boolean powerSourced, @Nullable Integer numberPhases, boolean paused) {
 
         /** A TxProfile lapses with its transaction; anything else lands in the charger's persistent default. */
         boolean persists() {
@@ -279,9 +284,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
 
         ProfileClaim withoutPhases() {
-            return new ProfileClaim(lifecycle, generation, connectorId, transactionId, remoteTransactionId,
-                    forceTxDefault, chargePointMax, wireUnit, wireValue, limitAmps, limitWatts, powerSourced, null,
-                    paused);
+            return new ProfileClaim(lifecycle, generation, outletGeneration, outlet, connectorId, transactionId,
+                    remoteTransactionId, forceTxDefault, chargePointMax, wireUnit, wireValue, limitAmps, limitWatts,
+                    powerSourced, null, paused);
         }
     }
 
@@ -296,6 +301,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         long run;
         boolean hadTransaction;
         boolean moved;
+        Set<String> stops = Set.of();
         ThingUID bridgeUID = getThing().getBridgeUID();
         synchronized (published) {
             synchronized (lock) {
@@ -304,6 +310,11 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 ThingUID previousUID = chargePointUID;
                 moved = previousUID != null && (connectorId != config.connectorId || !previousUID.equals(bridgeUID));
                 if (moved) {
+                    // Raised before the new connectorId can be read, which tells a command built from it apart.
+                    outletGeneration++;
+                    // Read before the outlet changes, as a plain "true" means the one before.
+                    stops = rememberedStops();
+                    rememberedStopUnchecked = true;
                     // Another outlet: neither what the old one was still owed nor what it was set to goes to it.
                     limitDeferred = false;
                     currentLimitAmps = Double.NaN;
@@ -361,9 +372,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 chargePoint = parent;
             }
             published.clear();
+            keepRememberedStops(moved ? stops : rememberedStops());
         }
         if (moved) {
-            rememberPersistedStop(false);
             for (String channel : List.of(CHANNEL_METER_START, CHANNEL_METER_STOP, CHANNEL_SESSION_ENERGY,
                     CHANNEL_TIMESTAMP_START, CHANNEL_TIMESTAMP_STOP, CHANNEL_CHARGE_LIMIT, CHANNEL_POWER_LIMIT,
                     CHANNEL_NUMBER_PHASES)) {
@@ -574,41 +585,38 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         long started = lifecycle;
+        int outlet = outlet();
         switch (channelUID.getId()) {
             case CHANNEL_CHARGE_LIMIT:
                 Double limit = toAmps(command);
-                if (limit != null) {
+                // charge-limit and power-limit are mutually exclusive; the last one commanded wins.
+                if (limit != null && record(outlet, () -> {
                     currentLimitAmps = Math.max(0, limit);
-                    // charge-limit and power-limit are mutually exclusive; the last one commanded wins.
                     powerLimitWatts = Double.NaN;
-                    if (!paused) {
-                        applyLimit(CURRENT_RUN);
-                    }
+                }) && !paused) {
+                    applyCommandedLimit(outlet);
                 }
                 break;
             case CHANNEL_POWER_LIMIT:
                 Double powerWatts = toWatts(command);
-                if (powerWatts != null) {
-                    powerLimitWatts = Math.max(0, powerWatts);
-                    if (!paused) {
-                        applyLimit(CURRENT_RUN);
-                    }
+                if (powerWatts != null && record(outlet, () -> powerLimitWatts = Math.max(0, powerWatts)) && !paused) {
+                    applyCommandedLimit(outlet);
                 }
                 break;
             case CHANNEL_CLEAR_LIMIT:
                 if (command == OnOffType.ON) {
-                    currentLimitAmps = Double.NaN;
-                    powerLimitWatts = Double.NaN;
-                    if (!paused) {
-                        applyLimit(CURRENT_RUN);
+                    if (record(outlet, () -> {
+                        currentLimitAmps = Double.NaN;
+                        powerLimitWatts = Double.NaN;
+                    }) && !paused) {
+                        applyCommandedLimit(outlet);
                     }
                     publish(started, CHANNEL_CLEAR_LIMIT, OnOffType.OFF);
                 }
                 break;
             case CHANNEL_NUMBER_PHASES:
                 Integer phaseCount = toPhaseCount(command);
-                if (phaseCount != null) {
-                    numberPhasesRequested = phaseCount;
+                if (phaseCount != null && record(outlet, () -> numberPhasesRequested = phaseCount)) {
                     if (paused) {
                         break;
                     }
@@ -621,16 +629,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
                             publish(started, CHANNEL_NUMBER_PHASES, new DecimalType(0));
                         }
                     } else {
-                        applyLimit(CURRENT_RUN);
+                        applyCommandedLimit(outlet);
                     }
                 }
                 break;
             case CHANNEL_PAUSE:
-                if (command instanceof OnOffType onOff && !smartChargingUnsupported()) {
-                    // Recording a pause that never went out would leave the three limits above gated behind
-                    // it for good, since only a pause OFF command clears the flag.
-                    paused = onOff == OnOffType.ON;
-                    applyLimit(CURRENT_RUN);
+                // Recording a pause that never went out would leave the three limits above gated behind it for good,
+                // since only a pause OFF command clears the flag.
+                if (command instanceof OnOffType onOff && !smartChargingUnsupported()
+                        && record(outlet, () -> paused = onOff == OnOffType.ON)) {
+                    applyCommandedLimit(outlet);
                 }
                 break;
             case CHANNEL_ID_TAG:
@@ -642,40 +650,66 @@ public class OcppConnectorHandler extends BaseThingHandler {
             case CHANNEL_CHARGING:
                 if (command instanceof OnOffType onOff) {
                     if (onOff == OnOffType.ON) {
-                        remoteStart();
+                        remoteStart(outlet);
                     } else {
-                        remoteStop();
+                        remoteStop(outlet);
                     }
                 }
                 break;
             case CHANNEL_AVAILABILITY:
                 if (command instanceof OnOffType onOff) {
-                    changeAvailability(onOff == OnOffType.ON);
+                    changeAvailability(onOff == OnOffType.ON, outlet);
                 }
                 break;
             case CHANNEL_UNLOCK:
                 if (command == OnOffType.ON) {
-                    dispatchIfReady(commands().unlock(connectorId), "UnlockConnector");
+                    dispatchIfReady(commands().unlock(connectorId), "UnlockConnector", outlet);
                     publish(started, CHANNEL_UNLOCK, OnOffType.OFF);
                 }
                 break;
             case CHANNEL_HARDWARE_MAX_CURRENT:
-                changeHardwareMaxCurrent(command);
+                changeHardwareMaxCurrent(command, outlet);
                 break;
             default:
                 break;
         }
     }
 
+    private int outlet() {
+        // Not while a move is halfway, when the connectorId is still that of the previous outlet.
+        synchronized (lock) {
+            return outletGeneration;
+        }
+    }
+
+    /** @return false when the Thing has moved on from the outlet the command was given for */
+    private boolean record(int outlet, Runnable change) {
+        synchronized (lock) {
+            if (outlet != outletGeneration) {
+                return false;
+            }
+            change.run();
+            return true;
+        }
+    }
+
+    private void applyCommandedLimit(int outlet) {
+        applyLimit(CURRENT_RUN, outlet);
+    }
+
     private void applyLimit(long run) {
+        applyLimit(run, outletGeneration);
+    }
+
+    private void applyLimit(long run, int outlet) {
         if (smartChargingUnsupported()) {
             return;
         }
         if (isReadyToSend()) {
-            coalesceProfile(run, paused ? 0.0 : currentLimitAmps);
+            coalesceProfile(run, outlet, paused ? 0.0 : currentLimitAmps);
         } else {
             synchronized (lock) {
-                if (disposed || run == CURRENT_RUN || run == lifecycle) {
+                if (outlet == outletGeneration && (disposed || run == CURRENT_RUN || run == lifecycle)) {
                     limitDeferred = true;
                 }
             }
@@ -828,12 +862,14 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         int target;
+        int outlet;
         synchronized (published) {
             if (run != lifecycle || !rememberedStopUnchecked) {
                 return;
             }
             rememberedStopUnchecked = false;
             target = connectorId;
+            outlet = outletGeneration;
             // This run has an intent of its own, and sending it already overwrote whatever was there.
             if (!sendsCap() && (paused || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts))) {
                 return;
@@ -843,20 +879,20 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         OcppCommands commands = commands();
-        dispatch(commands.clearDefaultChargingProfile(target), "ClearChargingProfile[remembered-stop]")
-                .whenComplete((confirmation, ex) -> {
+        dispatch(commands.clearDefaultChargingProfile(target), "ClearChargingProfile[remembered-stop]",
+                () -> outlet == outletGeneration).whenComplete((confirmation, ex) -> {
                     boolean released = ex == null && commands.isAccepted(confirmation);
                     synchronized (published) {
-                        if (run != lifecycle) {
+                        if (outlet != outletGeneration) {
                             return;
                         }
                         if (released && !sendsCap()) {
                             storedDefault = null;
                             // Items restored from persistence may still say paused; a rule that only writes on
                             // change would then never send the pause it still wants.
-                            publish(run, CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
-                            publish(run, CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
-                            publish(run, CHANNEL_PAUSE, OnOffType.OFF);
+                            publish(lifecycle, CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
+                            publish(lifecycle, CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
+                            publish(lifecycle, CHANNEL_PAUSE, OnOffType.OFF);
                         } else if (ex != null) {
                             // Worth another attempt on the next reconnect: until it lands the stop still binds.
                             rememberedStopUnchecked = true;
@@ -864,14 +900,33 @@ public class OcppConnectorHandler extends BaseThingHandler {
                         if (released) {
                             logger.info("Connector {} released a 0 A charging profile left by an earlier run; "
                                     + "it would have suspended every charge", target);
-                            rememberPersistedStop(false);
+                            rememberPersistedStop(outletKey(), false);
                         }
                     }
                 });
     }
 
     private boolean isRememberedStop() {
-        return Boolean.parseBoolean(getThing().getProperties().get(PROPERTY_PERSISTED_STOP));
+        return rememberedStops().contains(outletKey());
+    }
+
+    /** The charge point is named too, as connector 1 of another charger is another outlet. */
+    private String outletKey() {
+        synchronized (lock) {
+            return chargePointUID + "#" + connectorId;
+        }
+    }
+
+    /** @return the outlets that still hold a stop this Thing wrote; a plain "true" of an earlier version is this one */
+    private Set<String> rememberedStops() {
+        Set<String> outlets = new LinkedHashSet<>(stopOutlets);
+        String stored = getThing().getProperties().get(PROPERTY_PERSISTED_STOP);
+        if (stored != null && !stored.isBlank()) {
+            for (String outlet : stored.split(",")) {
+                outlets.add("true".equals(outlet) ? outletKey() : outlet);
+            }
+        }
+        return outlets;
     }
 
     /**
@@ -879,9 +934,31 @@ public class OcppConnectorHandler extends BaseThingHandler {
      * through the registry, and on a connector that always writes the default profile every solar ramp step
      * would go through it; a stop arrives and leaves rarely, so only the transition is written.
      */
-    private void rememberPersistedStop(boolean stop) {
-        if (isRememberedStop() != stop) {
-            updateProperty(PROPERTY_PERSISTED_STOP, stop ? "true" : null);
+    private void rememberPersistedStop(String outlet, boolean stop) {
+        synchronized (published) {
+            Set<String> outlets = rememberedStops();
+            if (stop ? outlets.add(outlet) : outlets.remove(outlet)) {
+                stopOutlets = Set.copyOf(outlets);
+                updateProperty(PROPERTY_PERSISTED_STOP, outlets.isEmpty() ? null : String.join(",", outlets));
+            }
+        }
+    }
+
+    private void keepRememberedStops(Set<String> outlets) {
+        stopOutlets = Set.copyOf(outlets);
+        if (!outlets.isEmpty()) {
+            updateProperty(PROPERTY_PERSISTED_STOP, String.join(",", outlets));
+        }
+    }
+
+    /**
+     * The charger took the profile although the run or the outlet it was for is over. Answers arrive in order, so it is
+     * what the outlet holds, and a stop in it is still to be released: the check may have run before it was known.
+     */
+    private void rememberStopLeftBehind(ProfileClaim claim) {
+        synchronized (published) {
+            rememberPersistedStop(claim.outlet(), claim.wireValue() == 0);
+            rememberedStopUnchecked = true;
         }
     }
 
@@ -908,9 +985,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
         return cp != null && cp.isReady();
     }
 
-    private void coalesceProfile(long run, double amps) {
+    private void coalesceProfile(long run, int outlet, double amps) {
         ProfileClaim claim = null;
         synchronized (lock) {
+            if (outlet != outletGeneration) {
+                return;
+            }
             if (disposed) {
                 limitDeferred = true;
                 return;
@@ -1005,9 +1085,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
         if (open != null && !forceTxDefaultProfile && !cap) {
             limitHeldByTxProfile = true;
         }
-        return new ProfileClaim(lifecycle, profileGeneration, connectorId, open == null ? null : open.id(),
-                open == null ? null : open.remoteId(), forceTxDefaultProfile, cap, wireUnit, wireValue,
-                currentLimitAmps, watts, powerSourced, numberPhases, paused);
+        return new ProfileClaim(lifecycle, profileGeneration, outletGeneration, outletKey(), connectorId,
+                open == null ? null : open.id(), open == null ? null : open.remoteId(), forceTxDefaultProfile, cap,
+                wireUnit, wireValue, currentLimitAmps, watts, powerSourced, numberPhases, paused);
     }
 
     private boolean claimPublication(ProfileClaim claim) {
@@ -1059,35 +1139,38 @@ public class OcppConnectorHandler extends BaseThingHandler {
             setProfile(claim);
             return;
         }
-        dispatch(read, "GetCompositeSchedule").whenComplete((confirmation, ex) -> {
-            OcppCommands.AppliedLimit applied = ex == null ? commands.appliedLimitOf(confirmation, inWatts) : null;
-            // The outbound queue runs in order, so a newer claim reads after this one's write and decides itself.
-            boolean write = inRun(claim.lifecycle(), () -> {
-                if (!isNewest(claim)) {
-                    return false;
-                }
-                if (applied != null) {
-                    compositeReadFailures.set(0);
-                } else if (ex != null && unsupportedFeatureError(ex) != null) {
-                    compositeReadFailures.set(COMPOSITE_READ_FAILURE_LIMIT);
-                } else {
-                    compositeReadFailures.incrementAndGet();
-                }
-                if (applied != null && claim.persists() && StoredDefault.of(claim).equals(storedDefault)
-                        && alreadyApplied(applied, claim)) {
-                    logger.debug("Connector {} already applies {} {}; default profile not rewritten",
-                            claim.connectorId(), claim.wireValue(), claim.wireUnit());
-                    if (landAccepted(claim, false) && !claim.chargePointMax()) {
-                        rememberPersistedStop(claim.wireValue() == 0);
+        dispatch(read, "GetCompositeSchedule", () -> claim.lifecycle() == lifecycle)
+                .whenComplete((confirmation, ex) -> {
+                    OcppCommands.AppliedLimit applied = ex == null ? commands.appliedLimitOf(confirmation, inWatts)
+                            : null;
+                    // The outbound queue runs in order, so a newer claim reads after this one's write and decides
+                    // itself.
+                    boolean write = inRun(claim.lifecycle(), () -> {
+                        if (!isNewest(claim)) {
+                            return false;
+                        }
+                        if (applied != null) {
+                            compositeReadFailures.set(0);
+                        } else if (ex != null && unsupportedFeatureError(ex) != null) {
+                            compositeReadFailures.set(COMPOSITE_READ_FAILURE_LIMIT);
+                        } else {
+                            compositeReadFailures.incrementAndGet();
+                        }
+                        if (applied != null && claim.persists() && StoredDefault.of(claim).equals(storedDefault)
+                                && alreadyApplied(applied, claim)) {
+                            logger.debug("Connector {} already applies {} {}; default profile not rewritten",
+                                    claim.connectorId(), claim.wireValue(), claim.wireUnit());
+                            if (landAccepted(claim, false) && !claim.chargePointMax()) {
+                                rememberPersistedStop(claim.outlet(), claim.wireValue() == 0);
+                            }
+                            return false;
+                        }
+                        return true;
+                    });
+                    if (write) {
+                        setProfile(claim);
                     }
-                    return false;
-                }
-                return true;
-            });
-            if (write) {
-                setProfile(claim);
-            }
-        });
+                });
     }
 
     private record StoredDefault(ChargingRateUnitType unit, double value, @Nullable Integer numberPhases) {
@@ -1131,12 +1214,16 @@ public class OcppConnectorHandler extends BaseThingHandler {
         dispatch(commands.setChargingProfile(claim.connectorId(), claim.wireValue(),
                 claim.wireUnit() == ChargingRateUnitType.W, requestedPhases == null ? 0 : requestedPhases,
                 claim.forceTxDefault(), claim.transactionId(), claim.remoteTransactionId(), claim.chargePointMax()),
-                "SetChargingProfile").whenComplete((confirmation, ex) -> {
+                "SetChargingProfile", () -> claim.lifecycle() == lifecycle).whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
                         if (logger.isDebugEnabled()) {
                             logAppliedLimit(claim);
                         }
                         if (!inRun(claim.lifecycle(), () -> landAcceptedAndRemember(claim, persists))) {
+                            if (persists && !claim.chargePointMax()) {
+                                rememberStopLeftBehind(claim);
+                                dropRememberedStop(lifecycle);
+                            }
                             logger.debug("Stale SetChargingProfile confirmation on connector {} ignored", connectorId);
                         }
                     } else if (ex == null) {
@@ -1185,7 +1272,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return false;
         }
         if (persists && !claim.chargePointMax()) {
-            rememberPersistedStop(claim.wireValue() == 0);
+            rememberPersistedStop(claim.outlet(), claim.wireValue() == 0);
         }
         return true;
     }
@@ -1389,8 +1476,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private void clearProfile(ProfileClaim claim) {
         OcppCommands commands = commands();
         storedDefault = null;
-        dispatch(commands.clearChargingProfile(claim.connectorId(), claim.chargePointMax()), "ClearChargingProfile")
-                .whenComplete((confirmation, ex) -> {
+        dispatch(commands.clearChargingProfile(claim.connectorId(), claim.chargePointMax()), "ClearChargingProfile",
+                () -> claim.lifecycle() == lifecycle).whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
                         if (!inRun(claim.lifecycle(), () -> landCleared(claim))) {
                             logger.debug("Stale ClearChargingProfile confirmation on connector {} ignored",
@@ -1418,21 +1505,21 @@ public class OcppConnectorHandler extends BaseThingHandler {
         storedDefault = null;
         lastAccepted = null;
         if (!claim.chargePointMax()) {
-            rememberPersistedStop(false);
+            rememberPersistedStop(claim.outlet(), false);
         }
         return true;
     }
 
-    private void remoteStart() {
+    private void remoteStart(int outlet) {
         pendingStop.set(null);
         int run = abandonRemoteStart();
         String chosen = pendingStartTag;
         String tag = chosen != null ? chosen : remoteStartTag;
         if (isReadyToSend()) {
-            attemptRemoteStart(run, connectorId, remoteStartRetries, tag);
+            attemptRemoteStart(run, outlet, connectorId, remoteStartRetries, tag);
         } else {
             logger.debug("RemoteStart on connector {} not sent — charge point not ready", connectorId);
-            retryRemoteStartLater(run, connectorId, remoteStartRetries, tag);
+            retryRemoteStartLater(run, outlet, connectorId, remoteStartRetries, tag);
         }
     }
 
@@ -1448,28 +1535,29 @@ public class OcppConnectorHandler extends BaseThingHandler {
         publish(started, CHANNEL_ID_TAG, new StringType(pending != null ? pending : remoteStartTag));
     }
 
-    private void attemptRemoteStart(int run, int connector, int remaining, String tag) {
+    private void attemptRemoteStart(int run, int outlet, int connector, int remaining, String tag) {
         OcppChargePointHandler parent = chargePointHandler();
         TokenType type = parent == null ? TokenType.UNKNOWN : parent.tokenTypeOf(tag);
         long started = lifecycle;
-        dispatch(commands().remoteStart(connector, tag, type), "RemoteStart").whenComplete((confirmation, ex) -> {
-            if (ex == null && commands().isAccepted(confirmation)) {
-                inRun(started, () -> {
-                    if (tag.equals(pendingStartTag)) {
-                        pendingStartTag = null;
-                        publishStartTag(started);
+        dispatch(commands().remoteStart(connector, tag, type), "RemoteStart", () -> outlet == outletGeneration)
+                .whenComplete((confirmation, ex) -> {
+                    if (ex == null && commands().isAccepted(confirmation)) {
+                        inRun(started, () -> {
+                            if (tag.equals(pendingStartTag)) {
+                                pendingStartTag = null;
+                                publishStartTag(started);
+                            }
+                            return true;
+                        });
                     }
-                    return true;
+                    if (ex != null) {
+                        retryRemoteStartLater(run, outlet, connector, remaining, tag);
+                    }
                 });
-            }
-            if (ex != null) {
-                retryRemoteStartLater(run, connector, remaining, tag);
-            }
-        });
     }
 
     /** A dropped connection uses up attempts too, so a start is never sent long after it was asked for. */
-    private void retryRemoteStartLater(int run, int connector, int remaining, String tag) {
+    private void retryRemoteStartLater(int run, int outlet, int connector, int remaining, String tag) {
         if (remaining <= 0 || run != remoteStartRun.get() || startTaken()) {
             return;
         }
@@ -1480,9 +1568,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 return;
             }
             if (isReadyToSend()) {
-                attemptRemoteStart(run, connector, remaining - 1, tag);
+                attemptRemoteStart(run, outlet, connector, remaining - 1, tag);
             } else {
-                retryRemoteStartLater(run, connector, remaining - 1, tag);
+                retryRemoteStartLater(run, outlet, connector, remaining - 1, tag);
             }
         }, REMOTE_START_RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
     }
@@ -1492,9 +1580,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
         return open != null && open.authorized() && !rebooted;
     }
 
-    private void remoteStop() {
+    private void remoteStop(int outlet) {
         abandonRemoteStart();
-        OpenTransaction open = transaction;
+        OpenTransaction open;
+        synchronized (lock) {
+            open = outlet == outletGeneration ? transaction : null;
+        }
         if (open == null) {
             logger.debug("No active transaction to stop on connector {}", connectorId);
             return;
@@ -1546,22 +1637,22 @@ public class OcppConnectorHandler extends BaseThingHandler {
         return System.currentTimeMillis();
     }
 
-    private void changeAvailability(boolean operative) {
+    private void changeAvailability(boolean operative, int outlet) {
         if (!isReadyToSend()) {
             logger.debug("ChangeAvailability on connector {} skipped — charge point not ready", connectorId);
             return;
         }
         OcppCommands commands = commands();
         long started = lifecycle;
-        dispatch(commands.changeAvailability(connectorId, operative), "ChangeAvailability")
-                .whenComplete((confirmation, ex) -> {
+        dispatch(commands.changeAvailability(connectorId, operative), "ChangeAvailability",
+                () -> outlet == outletGeneration).whenComplete((confirmation, ex) -> {
                     if (ex == null && commands.isAccepted(confirmation)) {
                         publish(started, CHANNEL_AVAILABILITY, OnOffType.from(operative));
                     }
                 });
     }
 
-    private void changeHardwareMaxCurrent(Command command) {
+    private void changeHardwareMaxCurrent(Command command, int outlet) {
         if (hardwareMaxCurrentKey.isBlank()) {
             logger.debug("Connector {} has no hardwareMaxCurrentKey configured", connectorId);
             return;
@@ -1583,11 +1674,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return;
         }
         long started = lifecycle;
-        dispatch(request, "ChangeConfiguration[hardwareMax]").whenComplete((confirmation, ex) -> {
-            if (ex == null && commands().isAccepted(confirmation)) {
-                publish(started, CHANNEL_HARDWARE_MAX_CURRENT, new QuantityType<>(rounded, Units.AMPERE));
-            }
-        });
+        dispatch(request, "ChangeConfiguration[hardwareMax]", () -> outlet == outletGeneration)
+                .whenComplete((confirmation, ex) -> {
+                    if (ex == null && commands().isAccepted(confirmation)) {
+                        publish(started, CHANNEL_HARDWARE_MAX_CURRENT, new QuantityType<>(rounded, Units.AMPERE));
+                    }
+                });
     }
 
     private void pollMeterValues() {
@@ -1644,9 +1736,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
         });
     }
 
-    private void dispatchIfReady(eu.chargetime.ocpp.model.Request request, String name) {
+    private void dispatchIfReady(eu.chargetime.ocpp.model.Request request, String name, int outlet) {
         if (isReadyToSend()) {
-            dispatch(request, name);
+            dispatch(request, name, () -> outlet == outletGeneration);
         } else {
             logger.debug("{} on connector {} skipped — charge point not ready", name, connectorId);
         }
