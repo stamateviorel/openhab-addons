@@ -196,6 +196,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private volatile boolean limitDeferred;
     // The charger turned the last limit down, so what an earlier run left there still applies.
     private volatile boolean limitRefused;
+    // The connector's default is this run's own, also after an edit of the Thing.
+    private volatile boolean defaultSetHere;
     // The unit the last profile went out in, checked again once the charger has said which units it takes.
     private volatile @Nullable ChargingRateUnitType lastWireUnit;
     // Cleared once this run has accounted for a stop a previous run may have left on the charger.
@@ -326,6 +328,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     rememberedStopUnchecked = true;
                     // Another outlet: neither what the old one was still owed nor what it was set to goes to it.
                     limitDeferred = false;
+                    defaultSetHere = false;
                     currentLimitAmps = Double.NaN;
                     powerLimitWatts = Double.NaN;
                     numberPhasesRequested = 0;
@@ -1307,6 +1310,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
                                 if (cp != null) {
                                     cp.defaultProfileWritten(claim.connectorId(), getThing().getUID(), true);
                                 }
+                                synchronized (lock) {
+                                    defaultSetHere |= claim.outletGeneration() == outletGeneration;
+                                }
                                 rememberStopLeftBehind(claim);
                             }
                             if (inRun(claim.lifecycle(), () -> deferAndRetry(claim))) {
@@ -1349,6 +1355,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
             return false;
         }
         if (persists && !claim.chargePointMax()) {
+            defaultSetHere = true;
             rememberPersistedStop(claim.outlet(), claim.wireValue() == 0);
         }
         return true;
@@ -1460,16 +1467,24 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     /**
      * Only for a stop an earlier run left. One this run set stays: releasing it for a limit the charger refused would
-     * have the car charge without any.
+     * have the car charge without any. For the same reason none is released during a charge.
      */
     private void releaseStopBehindRefusal(ProfileClaim claim) {
         if (claim.persists() && claim.wireValue() != 0 && inRun(claim.lifecycle(), () -> {
-            if (!isNewest(claim) || lastAccepted != null) {
-                return false;
+            // In one go with the check, or a newer limit claimed in between would count as refused.
+            synchronized (lock) {
+                if (!isNewest(claim) || defaultSetHere) {
+                    return false;
+                }
+                if (transaction != null) {
+                    // Sent again once the charge is over, where a refusal can release the stop.
+                    limitHeldByTxProfile = true;
+                    return false;
+                }
+                limitRefused = true;
+                rememberedStopUnchecked = true;
+                return true;
             }
-            limitRefused = true;
-            rememberedStopUnchecked = true;
-            return true;
         })) {
             dropRememberedStop(claim.lifecycle());
         }
@@ -1608,6 +1623,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         storedDefault = null;
         lastAccepted = null;
         if (!claim.chargePointMax()) {
+            defaultSetHere = false;
             rememberPersistedStop(claim.outlet(), false);
         }
         return true;

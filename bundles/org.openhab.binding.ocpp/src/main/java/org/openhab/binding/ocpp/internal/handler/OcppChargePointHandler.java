@@ -145,6 +145,8 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     private volatile boolean operational;
     private final Map<String, String> acceptedMeasurands = new ConcurrentHashMap<>();
     private volatile ChargerCapabilities capabilities = ChargerCapabilities.unknown();
+    // Kept over a read that fails: the boot before may have been withdrawn with its list still to be sent.
+    private volatile boolean localAuthListSupported;
     private volatile List<String> localAuthList = List.of();
     private volatile @Nullable ScheduledFuture<?> bootConfigTask;
     private volatile @Nullable ScheduledFuture<?> livenessTask;
@@ -273,7 +275,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         updateProperty(PROPERTY_LOCAL_AUTH_LIST, tags.isEmpty() ? null : String.join(",", tags));
         updateState(CHANNEL_LOCAL_AUTH_LIST, new StringType(String.join(",", tags)));
         if (isReady() && Boolean.TRUE.equals(capabilities.supportsLocalAuthList().orElse(false))) {
-            provisionLocalAuthList(tags).whenComplete((confirmation, ex) -> {
+            provisionLocalAuthList(tags, null).whenComplete((confirmation, ex) -> {
                 if (ex != null) {
                     logger.warn("SendLocalList to {} failed: {}", chargePointId, ex.getMessage());
                 }
@@ -962,17 +964,27 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
     /** 2.0.1 answers GetBaseReport with NotifyReport messages, not in the response. */
     public void onCapabilities(Map<String, String> configurationKeys) {
         capabilities = ChargerCapabilities.fromKeys(configurationKeys);
+        localAuthListSupported = Boolean.TRUE.equals(capabilities.supportsLocalAuthList().orElse(false));
         publishCapabilities(capabilities);
         connectors.values().forEach(OcppConnectorHandler::onCapabilitiesRead);
-        reconcileLocalAuthList();
+        UUID currentSession = session;
+        if (currentSession != null) {
+            reconcileLocalAuthList(new BootConfigRun(currentSession, bootConfigGeneration.get()));
+        }
     }
 
     private void readCapabilities(BootConfigRun run) {
         if (version == OcppVersion.V2_0_1) {
             // The device model arrives as NotifyReport messages, so the burst cannot wait on this.
-            send(commands().readCapabilities(), run).whenComplete((confirmation, ex) -> {
-                if (ex != null) {
-                    logger.debug("Capability read for {} failed: {}", chargePointId, ex.getMessage());
+            OcppCommands commands = commands();
+            send(commands.readCapabilities(), run).whenComplete((confirmation, ex) -> {
+                if (ex != null || !commands.isAccepted(confirmation)) {
+                    logger.debug("Capability read for {} failed: {}", chargePointId,
+                            ex != null ? ex.getMessage() : confirmation);
+                    // No report follows to do it.
+                    if (isCurrent(run)) {
+                        reconcileLocalAuthList(run);
+                    }
                 }
             });
             runBootConfigBurst(run, false);
@@ -986,7 +998,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             if (read) {
                 connectors.values().forEach(OcppConnectorHandler::onCapabilitiesRead);
             }
-            reconcileLocalAuthList();
+            reconcileLocalAuthList(run);
             runBootConfigBurst(run, !read);
         });
     }
@@ -1021,6 +1033,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             return false;
         }
         capabilities = ChargerCapabilities.from(reported);
+        localAuthListSupported = Boolean.TRUE.equals(capabilities.supportsLocalAuthList().orElse(false));
         publishCapabilities(capabilities);
         return true;
     }
@@ -1181,8 +1194,8 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
      * The boot configuration is skipped once applied, so the list is reconciled on every connect instead: a list
      * edited while the charger was offline would otherwise never reach it.
      */
-    private void reconcileLocalAuthList() {
-        if (!Boolean.TRUE.equals(capabilities.supportsLocalAuthList().orElse(false))) {
+    private void reconcileLocalAuthList(BootConfigRun run) {
+        if (!localAuthListSupported) {
             return;
         }
         List<String> tags = localAuthList;
@@ -1190,18 +1203,21 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         if (tags.isEmpty() && (bridge == null || !bridge.hasProvisionedLocalAuthList(chargePointId))) {
             return;
         }
-        provisionLocalAuthList(tags).whenComplete((confirmation, ex) -> {
-            if (ex != null) {
+        provisionLocalAuthList(tags, run).whenComplete((confirmation, ex) -> {
+            if (ex != null && ex.getCause() instanceof CancellationException) {
+                logger.debug("Local authorization list for {} left to a newer boot", chargePointId);
+            } else if (ex != null) {
                 logger.warn("SendLocalList to {} failed: {}", chargePointId, ex.getMessage());
             }
         });
     }
 
-    private CompletableFuture<Confirmation> provisionLocalAuthList(List<String> tags) {
+    /** @param run the boot the list is sent for, or null for a changed list, which a newer boot does not withdraw */
+    private CompletableFuture<Confirmation> provisionLocalAuthList(List<String> tags, @Nullable BootConfigRun run) {
         OcppServerBridgeHandler server = serverHandler();
         int version = server == null ? 1 : server.localAuthListVersion(chargePointId, tags);
         OcppCommands commands = commands();
-        return send(commands.readLocalListVersion()).thenCompose(current -> {
+        return send(commands.readLocalListVersion(), run, null).thenCompose(current -> {
             Integer reported = commands.localListVersionOf(current);
             boolean installed = server != null && server.isLocalAuthListInstalled(chargePointId, version);
             // OCPP reports an emptied list as version 0, not the version that emptied it.
@@ -1211,7 +1227,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
             }
             Map<String, TokenType> tokens = new LinkedHashMap<>();
             tags.forEach(tag -> tokens.put(tag, tokenTypeOf(tag)));
-            return send(commands.sendLocalList(version, tokens)).thenApply(result -> {
+            return send(commands.sendLocalList(version, tokens), run, null).thenApply(result -> {
                 logger.info("Local authorization list sent to {}: version {}, {} tag(s), {}", chargePointId, version,
                         tags.size(), result);
                 if (server != null && commands.isAccepted(result)) {

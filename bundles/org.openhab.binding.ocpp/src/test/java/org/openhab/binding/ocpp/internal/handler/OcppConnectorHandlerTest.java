@@ -2859,6 +2859,82 @@ class OcppConnectorHandlerTest {
         verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isClear));
     }
 
+    @Test
+    void aStopOfAnEarlierRunStaysWhenALimitIsRefusedDuringAChargeOnAnAlwaysDefaultConnector() {
+        Map<String, String> properties = keepProperties();
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(anyInt())).thenReturn(null);
+        when(chargePoint.isReady()).thenReturn(false);
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("forceTxDefaultProfile", true)));
+        handler.initialize();
+        properties.put(PROPERTY_PERSISTED_STOP, "true");
+        startTransaction(7);
+        when(chargePoint.send(argThat(SetChargingProfileRequest.class::isInstance))).thenReturn(
+                CompletableFuture.completedFuture(new SetChargingProfileConfirmation(ChargingProfileStatus.Rejected)));
+        when(chargePoint.isReady()).thenReturn(true);
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isClear));
+
+        endTransaction(7);
+
+        verify(chargePoint).send(argThat(OcppConnectorHandlerTest::isClear));
+        assertFalse(properties.containsKey(PROPERTY_PERSISTED_STOP));
+    }
+
+    @Test
+    void aStopOfThisRunStaysWhenALimitIsRefusedAfterAnEdit() {
+        Map<String, String> properties = keepProperties();
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(anyInt())).thenReturn(null);
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(0));
+        handler.thingUpdated(thing);
+        when(chargePoint.send(argThat(SetChargingProfileRequest.class::isInstance))).thenReturn(
+                CompletableFuture.completedFuture(new SetChargingProfileConfirmation(ChargingProfileStatus.Rejected)));
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isClear));
+        assertTrue(properties.containsKey(PROPERTY_PERSISTED_STOP));
+    }
+
+    @Test
+    void aStopOfAnEarlierRunStaysWhenTheChargeStartsBeforeTheLimitIsRefused() {
+        Map<String, String> properties = keepProperties();
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        when(chargePoint.recoverTransactionId(anyInt())).thenReturn(null);
+        when(chargePoint.isReady()).thenReturn(false);
+        handler.initialize();
+        properties.put(PROPERTY_PERSISTED_STOP, "true");
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = holdFirstProfile(chargePoint);
+        when(chargePoint.isReady()).thenReturn(true);
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+        startTransaction(7);
+
+        answer.complete(new SetChargingProfileConfirmation(ChargingProfileStatus.Rejected));
+
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isClear));
+    }
+
+    @Test
+    void aStopOfThisRunWhoseAnswerWasLostStaysWhenTheNextLimitIsRefused() {
+        Map<String, String> properties = keepProperties();
+        OcppChargePointHandler chargePoint = attachReadyChargePoint();
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = holdFirstProfile(chargePoint);
+        handler.initialize();
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(0));
+        answer.completeExceptionally(new java.util.concurrent.TimeoutException("no answer"));
+        when(chargePoint.send(argThat(SetChargingProfileRequest.class::isInstance))).thenReturn(
+                CompletableFuture.completedFuture(new SetChargingProfileConfirmation(ChargingProfileStatus.Rejected)));
+
+        command(CHANNEL_CHARGE_LIMIT, new DecimalType(10));
+
+        verify(chargePoint, never()).send(argThat(OcppConnectorHandlerTest::isClear));
+        assertTrue(properties.containsKey(PROPERTY_PERSISTED_STOP));
+    }
+
     private static void sendUnlessWithdrawn(OcppChargePointHandler chargePoint) {
         when(chargePoint.send(any(), any())).thenAnswer(invocation -> {
             java.util.function.BooleanSupplier wanted = invocation.getArgument(1);
