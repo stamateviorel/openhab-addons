@@ -81,6 +81,7 @@ public class GoogleDriveBackupDestinationTest {
     private int failureStatus;
     private boolean failAfterStoring;
     private int parts;
+    private boolean unauthorized;
     private boolean folderExists;
     private boolean fileExists;
     private boolean quotaExceeded;
@@ -134,6 +135,10 @@ public class GoogleDriveBackupDestinationTest {
             if (body.length > 0) {
                 requests.add(new String(body, StandardCharsets.UTF_8));
             }
+        }
+        if (unauthorized) {
+            respond(exchange, 401, "{\"error\":\"invalid_client\"}");
+            return;
         }
         switch (path) {
             case "/device" ->
@@ -364,6 +369,27 @@ public class GoogleDriveBackupDestinationTest {
         assertUploaded(createFile());
 
         assertEquals(3, parts);
+    }
+
+    @Test
+    public void wrongClientIsReported() {
+        unauthorized = true;
+
+        IOException e = assertThrows(IOException.class, () -> destination.authorize());
+
+        assertEquals("The provider does not accept the client, check the settings", e.getMessage());
+    }
+
+    @Test
+    public void accessThatEndsDuringTheUploadIsReported() throws Exception {
+        allowAccess();
+        failingPart = 1;
+        failureStatus = 401;
+
+        IOException e = assertThrows(IOException.class, () -> destination.upload(createFile()));
+
+        assertEquals("The access ended during the upload", e.getMessage());
+        assertEquals(2, parts);
     }
 
     @Test

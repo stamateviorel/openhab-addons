@@ -29,6 +29,7 @@ import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.ContentResponse;
 import org.eclipse.jetty.client.HttpClient;
+import org.eclipse.jetty.client.HttpResponseException;
 import org.eclipse.jetty.client.Request;
 import org.eclipse.jetty.client.StringRequestContent;
 import org.eclipse.jetty.http.HttpHeader;
@@ -274,6 +275,10 @@ public class GoogleDriveBackupDestination implements BackupDestination {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted", e);
         } catch (ExecutionException | TimeoutException e) {
+            // Jetty reports the status 401 as a failure if the response has no WWW-Authenticate header.
+            if (e.getCause() instanceof HttpResponseException) {
+                throw new IOException("Google Drive does not accept the access", e);
+            }
             throw new IOException("Google Drive cannot be reached", e);
         }
         if (HttpStatus.isSuccess(response.getStatus())

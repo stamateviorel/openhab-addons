@@ -27,6 +27,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.ContentResponse;
 import org.eclipse.jetty.client.FormRequestContent;
 import org.eclipse.jetty.client.HttpClient;
+import org.eclipse.jetty.client.HttpResponseException;
 import org.eclipse.jetty.util.Fields;
 import org.openhab.core.auth.client.oauth2.AccessTokenResponse;
 import org.openhab.core.auth.client.oauth2.OAuthClientService;
@@ -219,6 +220,10 @@ class DeviceAuthorization {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted", e);
         } catch (ExecutionException | TimeoutException e) {
+            // Jetty reports the status 401 as a failure if the response has no WWW-Authenticate header.
+            if (e.getCause() instanceof HttpResponseException) {
+                throw new IOException("The provider does not accept the client, check the settings", e);
+            }
             throw new IOException("The provider cannot be reached", e);
         } catch (JsonParseException | IllegalStateException e) {
             throw new IOException("The response of the provider is not valid", e);

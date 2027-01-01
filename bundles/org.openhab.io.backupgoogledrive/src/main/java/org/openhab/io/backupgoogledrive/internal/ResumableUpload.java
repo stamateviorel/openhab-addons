@@ -28,6 +28,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.eclipse.jetty.client.BytesRequestContent;
 import org.eclipse.jetty.client.ContentResponse;
 import org.eclipse.jetty.client.HttpClient;
+import org.eclipse.jetty.client.HttpResponseException;
 import org.eclipse.jetty.client.Request;
 import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.HttpMethod;
@@ -144,6 +145,10 @@ class ResumableUpload {
             Thread.currentThread().interrupt();
             throw new UploadRefusedException("The upload was interrupted");
         } catch (ExecutionException | TimeoutException e) {
+            // Jetty reports the status 401 as a failure if the response has no WWW-Authenticate header.
+            if (e.getCause() instanceof HttpResponseException) {
+                throw new UploadRefusedException("The access ended during the upload");
+            }
             throw new IOException("The connection was lost", e);
         }
     }
