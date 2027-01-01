@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<addon:addon id="backupsmb" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:addon="https://openhab.org/schemas/addon/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/addon/v1.0.0 https://openhab.org/schemas/addon-1.0.0.xsd">
+
+	<type>misc</type>
+	<name>Backup to Network Share</name>
+	<description>Copies the backups of openHAB to a network share (SMB), such as a NAS or a Windows computer.</description>
+	<connection>local</connection>
+
+	<service-id>org.openhab.backupsmb</service-id>
+
+	<config-description-ref uri="io:backupsmb"/>
+
+</addon:addon>

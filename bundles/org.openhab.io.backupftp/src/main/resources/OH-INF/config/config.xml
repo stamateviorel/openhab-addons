@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config-description:config-descriptions
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:config-description="https://openhab.org/schemas/config-description/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/config-description/v1.0.0
+		https://openhab.org/schemas/config-description-1.0.0.xsd">
+
+	<config-description uri="io:backupftp">
+		<parameter name="host" type="text" required="true">
+			<context>network-address</context>
+			<label>Server</label>
+			<description>Name or IP address of the server.</description>
+		</parameter>
+		<parameter name="port" type="integer">
+			<label>Port</label>
+			<description>Empty for the default port.</description>
+		</parameter>
+		<parameter name="security" type="text">
+			<label>Encryption</label>
+			<description>Without encryption, the password and the backups can be read by others in the network.</description>
+			<default>EXPLICIT</default>
+			<options>
+				<option value="EXPLICIT">Explicit TLS</option>
+				<option value="IMPLICIT">Implicit TLS</option>
+				<option value="NONE">None</option>
+			</options>
+		</parameter>
+		<parameter name="verifyCertificate" type="boolean">
+			<label>Verify Certificate</label>
+			<description>Turn this off for a server in the local network that has a self-signed certificate.</description>
+			<default>true</default>
+		</parameter>
+		<parameter name="username" type="text" required="true">
+			<label>User Name</label>
+			<description>Name of the user.</description>
+		</parameter>
+		<parameter name="password" type="text">
+			<context>password</context>
+			<label>Password</label>
+			<description>Password of the user.</description>
+		</parameter>
+		<parameter name="folder" type="text">
+			<label>Folder</label>
+			<description>Folder on the server, which is created if necessary.</description>
+		</parameter>
+	</config-description>
+
+</config-description:config-descriptions>

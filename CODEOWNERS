@@ -504,6 +504,10 @@
 /bundles/org.openhab.binding.yioremote/ @miloit
 /bundles/org.openhab.binding.zoneminder/ @mhilbush
 /bundles/org.openhab.binding.zwavejs/ @lsiepel
+/bundles/org.openhab.io.backupftp/ @stamateviorel
+/bundles/org.openhab.io.backupgoogledrive/ @stamateviorel
+/bundles/org.openhab.io.backuponedrive/ @stamateviorel
+/bundles/org.openhab.io.backupsmb/ @stamateviorel
 /bundles/org.openhab.io.eebus/ @stamateviorel
 /bundles/org.openhab.io.homekit/ @andylintner @ccutrer @yfre
 /bundles/org.openhab.io.hueemulation/ @digitaldan

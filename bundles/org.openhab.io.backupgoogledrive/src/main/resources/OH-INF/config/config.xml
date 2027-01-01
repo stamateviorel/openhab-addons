@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config-description:config-descriptions
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:config-description="https://openhab.org/schemas/config-description/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/config-description/v1.0.0
+		https://openhab.org/schemas/config-description-1.0.0.xsd">
+
+	<config-description uri="io:backupgoogledrive">
+		<parameter name="clientId" type="text" required="true">
+			<label>Client ID</label>
+			<description>ID of the OAuth client of the type "TVs and Limited Input devices" that you created in the Google Cloud
+				console.</description>
+		</parameter>
+		<parameter name="clientSecret" type="text" required="true">
+			<context>password</context>
+			<label>Client Secret</label>
+			<description>Secret of the OAuth client.</description>
+		</parameter>
+		<parameter name="folder" type="text">
+			<label>Folder</label>
+			<description>Folder in Google Drive, which is created if necessary.</description>
+			<default>openHAB Backups</default>
+		</parameter>
+	</config-description>
+
+</config-description:config-descriptions>

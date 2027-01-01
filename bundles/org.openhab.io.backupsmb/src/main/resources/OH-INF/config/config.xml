@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config-description:config-descriptions
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:config-description="https://openhab.org/schemas/config-description/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/config-description/v1.0.0
+		https://openhab.org/schemas/config-description-1.0.0.xsd">
+
+	<config-description uri="io:backupsmb">
+		<parameter name="host" type="text" required="true">
+			<context>network-address</context>
+			<label>Server</label>
+			<description>Name or IP address of the server.</description>
+		</parameter>
+		<parameter name="share" type="text" required="true">
+			<label>Share</label>
+			<description>Name of the share.</description>
+		</parameter>
+		<parameter name="folder" type="text">
+			<label>Folder</label>
+			<description>Folder in the share, which is created if necessary.</description>
+		</parameter>
+		<parameter name="username" type="text">
+			<label>User Name</label>
+			<description>Empty for a share that everyone can write to.</description>
+		</parameter>
+		<parameter name="password" type="text">
+			<context>password</context>
+			<label>Password</label>
+			<description>Password of the user.</description>
+		</parameter>
+		<parameter name="domain" type="text">
+			<label>Domain</label>
+			<description>Only needed for a user of a Windows domain.</description>
+		</parameter>
+	</config-description>
+
+</config-description:config-descriptions>
