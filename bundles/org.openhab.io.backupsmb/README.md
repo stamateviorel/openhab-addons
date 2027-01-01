@@ -27,6 +27,6 @@ org.openhab.backupsmb:password=secret
 
 ## Usage
 
-Turn on automatic backups in `Settings > Backups`. Each new automatic backup is copied, and old copies are deleted. A backup in the list can be copied by hand as well, and is then never deleted.
+Choose how often a backup is copied and how many copies are kept in `Settings > Backups > Automatic Backups`. Older automatic copies are deleted. A backup in the list can be copied by hand as well, and is then never deleted.
 
 **Backups contain passwords and access tokens, and are not encrypted.**
