@@ -115,22 +115,24 @@ public class OcppBindingConfig {
         return value instanceof String s && Boolean.parseBoolean(s);
     }
 
-    private static List<String> toList(@Nullable Object value) {
+    public static List<String> toList(@Nullable Object value) {
         Collection<?> raw;
         if (value instanceof Collection<?> collection) {
             raw = collection;
         } else if (value instanceof Object[] array) {
             raw = List.of(array);
         } else if (value instanceof String s) {
-            raw = List.of(s.split(","));
+            raw = List.of(s);
         } else {
             return List.of();
         }
         List<String> result = new ArrayList<>();
         for (Object element : raw) {
-            String tag = String.valueOf(element).trim();
-            if (!tag.isEmpty()) {
-                result.add(tag);
+            for (String part : String.valueOf(element).split(",")) {
+                String tag = part.trim();
+                if (!tag.isEmpty()) {
+                    result.add(tag);
+                }
             }
         }
         return List.copyOf(result);

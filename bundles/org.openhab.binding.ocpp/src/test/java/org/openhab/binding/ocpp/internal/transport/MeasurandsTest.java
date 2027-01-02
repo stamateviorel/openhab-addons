@@ -47,4 +47,9 @@ class MeasurandsTest {
         assertEquals("", Measurands.dropLast(""));
         assertEquals("", Measurands.dropLast("   "));
     }
+
+    @Test
+    void aTrailingSeparatorStillDropsAnEntry() {
+        assertEquals("A", Measurands.dropLast("A,B,"));
+    }
 }

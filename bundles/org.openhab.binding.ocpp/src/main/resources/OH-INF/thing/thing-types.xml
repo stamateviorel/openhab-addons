@@ -84,6 +84,12 @@
 					authentication — profile 0, for a trusted LAN only.</description>
 				<advanced>true</advanced>
 			</parameter>
+			<parameter name="whitelistTagIds" type="text" multiple="true">
+				<label>Authorized Tag IDs</label>
+				<description>Tags accepted on this server, in addition to the list in the binding configuration. With both empty,
+					every tag is accepted. Not used while a user is enabled.</description>
+				<advanced>true</advanced>
+			</parameter>
 			<parameter name="tlsKeystorePath" type="text">
 				<label>TLS Keystore Path</label>
 				<description>Path to a PKCS12 keystore holding the server's TLS certificate and key. When set, the OCPP

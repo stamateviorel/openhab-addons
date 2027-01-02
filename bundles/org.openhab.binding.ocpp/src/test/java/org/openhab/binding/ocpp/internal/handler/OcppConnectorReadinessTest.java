@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -905,5 +906,95 @@ class OcppConnectorReadinessTest {
         connector.setCallback(callback);
         connector.initialize();
         return connector;
+    }
+
+    private static org.openhab.binding.ocpp.internal.transport.event.TransactionEvent started() {
+        return org.openhab.binding.ocpp.internal.transport.Ocpp16Events
+                .toStarted(new eu.chargetime.ocpp.model.core.StartTransactionRequest(1, "tag", 100,
+                        java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC)), 7);
+    }
+
+    private static org.openhab.binding.ocpp.internal.transport.event.TransactionEvent ended() {
+        return org.openhab.binding.ocpp.internal.transport.Ocpp16Events
+                .toEnded(new eu.chargetime.ocpp.model.core.StopTransactionRequest(1600,
+                        java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC), 7), 7);
+    }
+
+    private int stopsSentAfter(Runnable change, String server) {
+        when(parent.getServerUID()).thenReturn(new ThingUID(THING_TYPE_SERVER, "server"));
+        handler.thingUpdated(handler.getThing());
+        handler.onTransactionStarted(1, started());
+        handler.handleCommand(new ChannelUID(CONN_UID, CHANNEL_CHARGING), OnOffType.OFF);
+        when(parent.getServerUID()).thenReturn(new ThingUID(THING_TYPE_SERVER, server));
+        when(parent.recoverTransactionId(1)).thenReturn(7);
+        change.run();
+        org.mockito.Mockito.clearInvocations(parent);
+
+        ready.set(true);
+        handler.onChargePointReady();
+
+        return (int) org.mockito.Mockito.mockingDetails(parent).getInvocations().stream()
+                .filter(call -> "send".equals(call.getMethod().getName()) && call.getArguments().length == 1
+                        && call.getArgument(0) instanceof eu.chargetime.ocpp.model.core.RemoteStopTransactionRequest)
+                .count();
+    }
+
+    @Test
+    void aStopThatWaitsDoesNotFollowTheThingToAnotherServer() {
+        assertEquals(0, stopsSentAfter(() -> handler.thingUpdated(handler.getThing()), "other"));
+    }
+
+    @Test
+    void aStopThatWaitsDoesNotFollowTheChargePointToAnotherServer() {
+        assertEquals(0, stopsSentAfter(this::chargePointGoesOffline, "other"));
+    }
+
+    @Test
+    void aStopThatWaitsOutlivesTheChargePointGoingOffline() {
+        assertEquals(1, stopsSentAfter(this::chargePointGoesOffline, "server"));
+    }
+
+    private void chargePointGoesOffline() {
+        handler.bridgeStatusChanged(new org.openhab.core.thing.ThingStatusInfo(
+                org.openhab.core.thing.ThingStatus.OFFLINE, org.openhab.core.thing.ThingStatusDetail.NONE, null));
+    }
+
+    @Test
+    void aStopThatWaitsOutlivesAnEditOnTheSameServer() {
+        assertEquals(1, stopsSentAfter(() -> handler.thingUpdated(handler.getThing()), "server"));
+    }
+
+    @Test
+    void theStopTimeSettlesBeforeTheTransactionIsCleared() {
+        handler.onTransactionStarted(1, started());
+
+        handler.onTransactionEnded(1, ended());
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(callback);
+        order.verify(callback).stateUpdated(eq(new ChannelUID(CONN_UID, CHANNEL_TIMESTAMP_STOP)), any());
+        order.verify(callback).stateUpdated(eq(new ChannelUID(CONN_UID, CHANNEL_TRANSACTION_ID)), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void aStopWithoutAKnownMeterStartPublishesNoSessionTotal() {
+        handler.onTransactionEnded(1, ended());
+
+        verify(callback).stateUpdated(eq(new ChannelUID(CONN_UID, CHANNEL_SESSION_ENERGY)), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    void aStopAfterAvailableStillGivesTheTotalWhenTheThingWasEditedInBetween() {
+        handler.onTransactionStarted(1, started());
+        handler.onStatusNotification(1,
+                org.openhab.binding.ocpp.internal.transport.Ocpp16Events
+                        .toStatusInfo(new eu.chargetime.ocpp.model.core.StatusNotificationRequest(1,
+                                eu.chargetime.ocpp.model.core.ChargePointErrorCode.NoError,
+                                eu.chargetime.ocpp.model.core.ChargePointStatus.Available)));
+        handler.thingUpdated(handler.getThing());
+
+        handler.onTransactionEnded(1, ended());
+
+        verify(callback).stateUpdated(eq(new ChannelUID(CONN_UID, CHANNEL_LAST_SESSION_ENERGY)),
+                eq(new QuantityType<>(1500, Units.WATT_HOUR)));
     }
 }

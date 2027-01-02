@@ -9,7 +9,9 @@
 
 		<parameter name="whitelistTagIds" type="text" multiple="true">
 			<label>Authorized Tag IDs</label>
-			<description>idTag whitelist. Empty accepts every tag; otherwise unknown tags are rejected.</description>
+			<description>idTag whitelist for every server. Unknown tags are rejected; with no list set here or on the server,
+				every
+				tag is accepted.</description>
 		</parameter>
 
 		<parameter name="autoLearn" type="boolean">

@@ -116,6 +116,7 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     private volatile @Nullable OcppTransport transport;
     private volatile @Nullable OcppDiscoveryService discoveryService;
     private volatile OcppServerConfiguration config = new OcppServerConfiguration();
+    private volatile List<String> ownWhitelist = List.of();
 
     public OcppServerBridgeHandler(Bridge bridge, StorageService storageService, OcppBindingConfig bindingConfig,
             ItemRegistry itemRegistry) {
@@ -146,6 +147,7 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     public void initialize() {
         config = getConfigAs(OcppServerConfiguration.class);
         OcppServerConfiguration localConfig = config;
+        ownWhitelist = OcppBindingConfig.toList(localConfig.whitelistTagIds);
         if (!localConfig.authPassword.isEmpty() && !localConfig.authPassword.matches("[\\x21-\\x7E]{16,40}")) {
             updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
                     "@text/offline.configuration-error.auth-password-length");
@@ -418,7 +420,7 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
         if (idToken == null) {
             return;
         }
-        if (bindingConfig.isAutoLearn() && !bindingConfig.getWhitelist().contains(idToken)) {
+        if (bindingConfig.isAutoLearn() && !isWhitelisted(idToken)) {
             bindingConfig.addToWhitelist(idToken);
         } else if (bindingConfig.isDiscoverCards()) {
             CpmsService service = cpms;
@@ -591,11 +593,14 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
                 return decision;
             }
         }
-        List<String> whitelist = bindingConfig.getWhitelist();
-        if (!whitelist.isEmpty()) {
-            return idTag != null && whitelist.contains(idTag);
+        if (!bindingConfig.getWhitelist().isEmpty() || !ownWhitelist.isEmpty()) {
+            return idTag != null && isWhitelisted(idTag);
         }
         return !hasEnabledCpmsUsers();
+    }
+
+    private boolean isWhitelisted(String idTag) {
+        return bindingConfig.getWhitelist().contains(idTag) || ownWhitelist.contains(idTag);
     }
 
     /**

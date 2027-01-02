@@ -31,17 +31,18 @@ The id is whatever path the charger appends to its backend URL — often its ser
 
 ## Binding Configuration
 
-Card authorization is edited under Settings → Add-on Settings → OCPP Binding, so it applies to the whole binding rather than to a single server Thing.
+Card authorization is edited under Settings → Add-on Settings → OCPP Binding, so it applies to every server Thing.
 
 | Name            | Type    | Description                                                                                                    | Default |
 | --------------- | ------- | ------------------------------------------------------------------------------------------------------------- | ------- |
-| whitelistTagIds | text[]  | idTag whitelist. Unknown tags are rejected; an empty list accepts every tag unless a user is enabled           | (empty) |
+| whitelistTagIds | text[]  | idTag whitelist. Unknown tags are rejected; with no list set, every tag is accepted unless a user is enabled    | (empty) |
 | autoLearn       | boolean | While on, a tapped tag not yet in the whitelist is added to it. Turn on to enrol cards, then off              | false   |
 | discoverCards   | boolean | While on, a tapped tag no user owns is offered in the inbox to create a user from                             | false   |
 
 `autoLearn` writes the tapped tag back into `whitelistTagIds` here, so the card list stays visible and editable in one place and no charger session is dropped while enrolling.
-An empty whitelist accepts every tag only while no `cpms-user` thing is enabled; as soon as one is, that user's cards and vehicles decide and an unknown tag is refused.
-Disabling every `cpms-user` thing hands the decision back to this whitelist.
+A `server` thing can add tags of its own with its `whitelistTagIds`; a tag on either list is accepted.
+With both lists empty, every tag is accepted, but only while no `cpms-user` thing is enabled; as soon as one is, that user's cards and vehicles decide and an unknown tag is refused.
+Disabling every `cpms-user` thing hands the decision back to the two lists.
 
 ## Thing Configuration
 
@@ -60,6 +61,7 @@ Disabling every `cpms-user` thing hands the decision back to this whitelist.
 | pingInterval                 | integer | WebSocket ping interval (s). A charger that does not answer a ping is disconnected, and many never do — leave at 0 unless yours is known to reply | 0       | no       | yes      |
 | requestTimeoutSeconds        | integer | Seconds before an unanswered request to a charger fails                                                                                           | 30      | no       | yes      |
 | authPassword                 | text    | HTTP Basic password chargers must present (username = charge point id). Empty disables authentication                                              | (empty) | no       | yes      |
+| whitelistTagIds              | text[]  | Tags accepted on this server, on top of the binding's own whitelist. Not used while a `cpms-user` is enabled                                      | (empty) | no       | yes      |
 | tlsKeystorePath              | text    | Path to a PKCS12 keystore with the server's TLS certificate and key. When set, the endpoint runs `wss://` (TLS) instead of `ws://`                | (empty) | no       | yes      |
 | tlsKeystorePassword          | text    | Password for the TLS keystore (store and key)                                                                                                     | (empty) | no       | yes      |
 | chargerIds                   | text[]  | Charge point id allow-list. Empty accepts any charger; otherwise unlisted ones are rejected                                                       | (empty) | no       | yes      |
@@ -68,7 +70,7 @@ These settings are pushed to a charger as ChangeConfiguration requests after it 
 A request a charger leaves unanswered fails after `requestTimeoutSeconds`; the OCPP library itself would wait on it forever.
 Measurands a charger rejects are dropped one at a time until it accepts them, and the accepted set is remembered per configuration key.
 The binding also runs a heartbeat-derived liveness watchdog and self-heals when a charger reconnects under a new session.
-Card authorization is configured binding-wide, not per server — see [Binding Configuration](#binding-configuration) above.
+Cards for every server go in the binding's own whitelist, see [Binding Configuration](#binding-configuration) above; `whitelistTagIds` here adds to it.
 For the charger's own offline authorization cache, see the `chargepoint` `local-auth-list` channel below.
 
 ### `chargepoint`
@@ -256,7 +258,7 @@ For chargers that reject a TxProfile outside a transaction (e.g. Phoenix CHARX),
 The connector's writable channels map to OCPP commands, and each updates only once the charger confirms the command — a rejected request leaves the channel showing the real state rather than the requested one.
 
 `charging` starts and stops a transaction: sending it `ON` issues a `RemoteStartTransaction`, `OFF` a `RemoteStopTransaction`.
-The transaction is started with the idTag from the connector's `remoteStartTag` (default `openhab`), which has to be authorized: by this binding — through the Authorized Tag IDs list in [Binding Configuration](#binding-configuration), or, as soon as a `cpms-user` thing is enabled, through that user's cards and vehicles — and by the charger itself if it enforces its own whitelist.
+The transaction is started with the idTag from the connector's `remoteStartTag` (default `openhab`), which has to be authorized: by this binding — through the Authorized Tag IDs in [Binding Configuration](#binding-configuration) or on the `server` thing, or, as soon as a `cpms-user` thing is enabled, through that user's cards and vehicles — and by the charger itself if it enforces its own whitelist.
 So if `ON` does nothing, set `remoteStartTag` to a tag your charger accepts, or allow that tag on the charger.
 To start as someone else — a particular card, or a vehicle's own AutoCharge identity — send that token as a command to the connector's `id-tag` channel first; the next `ON` presents it, typed as a vehicle where a user lists it under `vehicles`.
 It is spent by a start the charger accepts — a start the charger rejects keeps it, so it does not have to be set again — and any session beginning clears it.
@@ -291,7 +293,7 @@ A `charge-limit` set during a pause is kept and sent when the pause ends.
 ## Users and Usage
 
 A private site with several chargers often wants to know who charged and how much.
-Add a `cpms-user` thing per person and the binding tracks their energy and can gate authorization on their cards — all optional; with no `cpms-user` enabled, authorization falls back to the [Binding Configuration](#binding-configuration) whitelist and no usage is tracked.
+Add a `cpms-user` thing per person and the binding tracks their energy and can gate authorization on their cards — all optional; with no `cpms-user` enabled, authorization falls back to the whitelists of the [binding](#binding-configuration) and the `server` thing, and no usage is tracked.
 
 A `cpms-user` carries the person's `cards` (their RFID idTags), their `vehicles`, an `enabled` switch (off blocks that person from starting a charge), and an optional `monthlyCapKwh`.
 

@@ -1570,4 +1570,28 @@ class OcppBootConfigTest {
         connector.initialize();
         return connector;
     }
+
+    @Test
+    void aCallErrorFromTheChargerCountsAsActivity() {
+        when(transport.send(any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new java.util.concurrent.CompletionException(
+                        new eu.chargetime.ocpp.CallErrorException("NotSupported", "", null))));
+        org.mockito.Mockito.clearInvocations(callback);
+
+        handler.sendNow(new eu.chargetime.ocpp.model.core.GetConfigurationRequest(), unbooted());
+
+        verify(callback, timeout(2000)).stateUpdated(eq(new ChannelUID(CP_UID, CHANNEL_LAST_SEEN)), any());
+    }
+
+    @Test
+    void aRequestThatGotNoAnswerIsNoActivity() {
+        when(transport.send(any(), any()))
+                .thenReturn(CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException("no answer")));
+        org.mockito.Mockito.clearInvocations(callback);
+
+        handler.sendNow(new eu.chargetime.ocpp.model.core.GetConfigurationRequest(), unbooted());
+
+        verify(callback, org.mockito.Mockito.after(200).never())
+                .stateUpdated(eq(new ChannelUID(CP_UID, CHANNEL_LAST_SEEN)), any());
+    }
 }

@@ -873,4 +873,45 @@ class OcppServerBridgeHandlerTest {
 
         verify(transport).closeSession(session);
     }
+
+    @Test
+    void aTagOnTheServersOwnListIsAcceptedAndAStrangerIsNot() {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("whitelistTagIds", List.of("SERVER"))));
+        handler.initialize();
+
+        assertTrue(handler.isTagAuthorized("SERVER"));
+        assertFalse(handler.isTagAuthorized("STRANGER"));
+        assertFalse(handler.isTagAuthorized(null));
+    }
+
+    @Test
+    void aTagOnEitherListIsAccepted() {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("whitelistTagIds", List.of("SERVER"))));
+        handler = new TestableBridgeHandler(thing, storageService, transport,
+                Map.of("whitelistTagIds", List.of("BINDING")));
+        handler.setCallback(callback);
+        handler.initialize();
+
+        assertTrue(handler.isTagAuthorized("SERVER"));
+        assertTrue(handler.isTagAuthorized("BINDING"));
+        assertFalse(handler.isTagAuthorized("STRANGER"));
+    }
+
+    @Test
+    void anEmptyTagOnTheServersListAcceptsEveryCard() {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("whitelistTagIds", "")));
+        handler.initialize();
+
+        assertTrue(handler.isTagAuthorized("ANY"));
+    }
+
+    @Test
+    void theServersListIsReadLikeTheOneOfTheBinding() {
+        when(thing.getConfiguration()).thenReturn(new Configuration(Map.of("whitelistTagIds", " A , B ")));
+        handler.initialize();
+
+        assertTrue(handler.isTagAuthorized("A"));
+        assertTrue(handler.isTagAuthorized("B"));
+        assertFalse(handler.isTagAuthorized("C"));
+    }
 }

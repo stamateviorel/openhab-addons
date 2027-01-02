@@ -163,6 +163,10 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         super(bridge);
     }
 
+    public @Nullable ThingUID getServerUID() {
+        return getThing().getBridgeUID();
+    }
+
     public String getChargePointId() {
         return chargePointId;
     }
@@ -605,7 +609,7 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         // OCPP 1.6 §4.6 lets a charger skip Heartbeat while other traffic flows (Alfen does), so a reply
         // counts as activity.
         return transport.send(localSession, request).whenComplete((confirmation, ex) -> {
-            if (ex == null && localSession.equals(session)) {
+            if (localSession.equals(session) && (ex == null || OcppConnectorHandler.isCallError(ex))) {
                 recordActivity();
             }
         });

@@ -212,8 +212,7 @@ class MeterValueMapperTest {
 
     @Test
     void anOfferedCurrentOnTheNeutralAloneIsIgnored() {
-        assertEquals(Map.of(),
-                new MeterValueMapper().toStates(requestOf(sample("Current.Offered", "N", "A", "16"))));
+        assertEquals(Map.of(), new MeterValueMapper().toStates(requestOf(sample("Current.Offered", "N", "A", "16"))));
     }
 
     private static double offeredCurrent(SampledValue... samples) {

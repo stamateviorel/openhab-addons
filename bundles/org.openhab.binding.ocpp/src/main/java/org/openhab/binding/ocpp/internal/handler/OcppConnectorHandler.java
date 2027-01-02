@@ -148,6 +148,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     private volatile int connectorId = 1;
     private @Nullable ThingUID chargePointUID;
+    private @Nullable ThingUID serverUID;
     private volatile boolean forceTxDefaultProfile;
     // The cap goes out as a ChargePointMaxProfile on connector 0 (profilePurpose), for chargers that store a
     // TxProfile/TxDefaultProfile and never apply it during a charge.
@@ -335,8 +336,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     paused = false;
                     lastWireUnit = null;
                     pendingStop.set(null);
+                    forgotten = null;
                     abandonRemoteStart();
                 }
+                adoptServer(parent);
                 connectorId = config.connectorId;
                 chargePointUID = bridgeUID;
                 chargePointMax = PURPOSE_CHARGE_POINT_MAX.equalsIgnoreCase(config.profilePurpose.trim());
@@ -375,7 +378,6 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 heldStatus = null;
                 rebooted = false;
                 capUnsupportedLogged = false;
-                forgotten = null;
                 closedTransaction = null;
                 limitHeldByTxProfile = false;
                 cancel(pendingFlush);
@@ -449,6 +451,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
             if (transaction != null || open.equals(closedTransaction)) {
                 return false;
             }
+            ForgottenTransaction late = forgotten;
+            if (late != null && late.transactionId() == open) {
+                forgotten = null;
+            }
             transaction = new OpenTransaction(open, remoteId, start, true, false, null);
             if (start != null) {
                 publish(run, CHANNEL_METER_START, new QuantityType<>(start, Units.WATT_HOUR));
@@ -484,8 +490,27 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
+    /** Every server counts its own transactions, so the same number is another charge there. */
+    private void adoptServer(@Nullable OcppChargePointHandler parent) {
+        ThingUID newServerUID = parent == null ? null : parent.getServerUID();
+        if (newServerUID == null) {
+            return;
+        }
+        synchronized (published) {
+            synchronized (lock) {
+                if (serverUID != null && !newServerUID.equals(serverUID)) {
+                    pendingStop.set(null);
+                    forgotten = null;
+                }
+                serverUID = newServerUID;
+            }
+        }
+    }
+
     @Override
     public void bridgeStatusChanged(ThingStatusInfo bridgeStatusInfo) {
+        // A charge point moved to another server re-initialises alone; its connectors only hear of it here.
+        adoptServer(chargePointHandler());
         // Not super: re-register with the charge point; stop polling when offline.
         if (bridgeStatusInfo.getStatus() == ThingStatus.ONLINE) {
             boolean registered = false;
@@ -1490,7 +1515,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
         }
     }
 
-    private static boolean isCallError(Throwable ex) {
+    static boolean isCallError(Throwable ex) {
         return ex instanceof CallErrorException || ex.getCause() instanceof CallErrorException;
     }
 
@@ -2297,12 +2322,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
             }
             OpenTransaction open = transaction;
             publishStopReading(started, event, open == null ? null : open.meterStart(), true);
-            // Energy totals must land before transaction-id clears, or a rule triggered by the end reads the mid-
-            // session value.
+            publishStopTimestamp(started, event);
+            // Both must land before transaction-id clears, or a rule triggered by the end reads the values of the
+            // running session or the one before.
             transaction = null;
             rebooted = false;
             publish(started, CHANNEL_TRANSACTION_ID, UnDefType.UNDEF);
-            publishStopTimestamp(started, event);
             resend = carryLimitPastTransaction(true);
         }
         if (resend) {
@@ -2327,6 +2352,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
             if (total >= 0) {
                 publish(started, CHANNEL_LAST_SESSION_ENERGY, new QuantityType<>(total, Units.WATT_HOUR));
             }
+        } else if (sessionIdle) {
+            publish(started, CHANNEL_SESSION_ENERGY, UnDefType.UNDEF);
         }
     }
 
