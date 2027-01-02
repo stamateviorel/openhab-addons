@@ -33,6 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
@@ -85,6 +87,9 @@ import eu.chargetime.ocpp.model.core.ChargingRateUnitType;
 @NonNullByDefault
 public class OcppConnectorHandler extends BaseThingHandler {
 
+    private static final String LIMIT_IN_AMPS = "A";
+    private static final String LIMIT_IN_WATTS = "W";
+    private static final Pattern STORED_LIMIT = Pattern.compile("([AW])(\\d+(?:\\.\\d+)?(?:E-?\\d+)?);(\\d)");
     private static final EnumSet<ConnectorStatus> CABLE_PRESENT = EnumSet.of(ConnectorStatus.PREPARING,
             ConnectorStatus.CHARGING, ConnectorStatus.SUSPENDED_EV, ConnectorStatus.SUSPENDED_EVSE,
             ConnectorStatus.FINISHING);
@@ -149,6 +154,9 @@ public class OcppConnectorHandler extends BaseThingHandler {
     private volatile int connectorId = 1;
     private @Nullable ThingUID chargePointUID;
     private @Nullable ThingUID serverUID;
+    /** Whether this run was given or cleared a limit, so the one of the run before no longer counts. */
+    private volatile boolean limitKnown;
+    private volatile boolean phasesKnown;
     private volatile boolean forceTxDefaultProfile;
     // The cap goes out as a ChargePointMaxProfile on connector 0 (profilePurpose), for chargers that store a
     // TxProfile/TxDefaultProfile and never apply it during a charge.
@@ -334,6 +342,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     powerLimitWatts = Double.NaN;
                     numberPhasesRequested = 0;
                     paused = false;
+                    limitKnown = false;
+                    phasesKnown = false;
                     lastWireUnit = null;
                     pendingStop.set(null);
                     forgotten = null;
@@ -385,6 +395,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 pendingFlush = null;
                 profileRetryTask = null;
                 chargePoint = parent;
+                keepLimitWhereItServes();
                 resumeWaitingStart();
             }
             published.clear();
@@ -529,6 +540,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                         this.chargePoint = parent;
                         // Under the lock, so a dispose() that follows unregisters what this registers.
                         parent.registerConnector(connectorId, this);
+                        keepLimitWhereItServes();
                         registered = true;
                     }
                 }
@@ -652,13 +664,17 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 if (limit != null && record(outlet, () -> {
                     currentLimitAmps = Math.max(0, limit);
                     powerLimitWatts = Double.NaN;
+                    limitChanged();
                 }) && !paused) {
                     applyCommandedLimit(outlet);
                 }
                 break;
             case CHANNEL_POWER_LIMIT:
                 Double powerWatts = toWatts(command);
-                if (powerWatts != null && record(outlet, () -> powerLimitWatts = Math.max(0, powerWatts)) && !paused) {
+                if (powerWatts != null && record(outlet, () -> {
+                    powerLimitWatts = Math.max(0, powerWatts);
+                    limitChanged();
+                }) && !paused) {
                     applyCommandedLimit(outlet);
                 }
                 break;
@@ -667,6 +683,7 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     if (record(outlet, () -> {
                         currentLimitAmps = Double.NaN;
                         powerLimitWatts = Double.NaN;
+                        limitChanged();
                     }) && !paused) {
                         applyCommandedLimit(outlet);
                     }
@@ -675,7 +692,13 @@ public class OcppConnectorHandler extends BaseThingHandler {
                 break;
             case CHANNEL_NUMBER_PHASES:
                 Integer phaseCount = toPhaseCount(command);
-                if (phaseCount != null && record(outlet, () -> numberPhasesRequested = phaseCount)) {
+                if (phaseCount != null && record(outlet, () -> {
+                    numberPhasesRequested = phaseCount;
+                    phasesKnown = true;
+                    if (!Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts)) {
+                        rememberLimit();
+                    }
+                })) {
                     if (paused) {
                         break;
                     }
@@ -695,8 +718,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
             case CHANNEL_PAUSE:
                 // Recording a pause that never went out would leave the three limits above gated behind it for good,
                 // since only a pause OFF command clears the flag.
-                if (command instanceof OnOffType onOff && !smartChargingUnsupported()
-                        && record(outlet, () -> paused = onOff == OnOffType.ON)) {
+                if (command instanceof OnOffType onOff && !smartChargingUnsupported() && record(outlet, () -> {
+                    recallLimit();
+                    paused = onOff == OnOffType.ON;
+                })) {
                     applyCommandedLimit(outlet);
                 }
                 break;
@@ -750,6 +775,65 @@ public class OcppConnectorHandler extends BaseThingHandler {
             change.run();
             return true;
         }
+    }
+
+    /** Called under the lock for every limit asked for, sent or not: one set during a pause is due when it ends. */
+    private void limitChanged() {
+        if (sendsCap() && isStop()) {
+            // Refused in this mode, so the cap in force stays the one to go back to.
+            return;
+        }
+        limitKnown = true;
+        rememberLimit();
+    }
+
+    /** The limit is kept per server and charge point, and either can have changed since it was given. */
+    private void keepLimitWhereItServes() {
+        if (limitKnown) {
+            rememberLimit();
+        }
+    }
+
+    private void rememberLimit() {
+        OcppChargePointHandler cp = chargePoint;
+        if (cp == null) {
+            return;
+        }
+        boolean inWatts = !Double.isNaN(powerLimitWatts);
+        double limit = inWatts ? powerLimitWatts : currentLimitAmps;
+        cp.rememberLimit(connectorId, Double.isNaN(limit) ? null
+                : (inWatts ? LIMIT_IN_WATTS : LIMIT_IN_AMPS) + limit + ";" + numberPhasesRequested);
+    }
+
+    /**
+     * The charger keeps its limit over a restart of openHAB while this handler starts without one. A pause takes the
+     * place of that limit, and a resume that knows none would lift the cap. Called under the lock.
+     */
+    private void recallLimit() {
+        OcppChargePointHandler cp = chargePoint;
+        if (cp == null || limitKnown || !Double.isNaN(currentLimitAmps) || !Double.isNaN(powerLimitWatts)) {
+            return;
+        }
+        if (startLimit >= 0 && transaction == null) {
+            currentLimitAmps = startLimit;
+            limitChanged();
+            return;
+        }
+        Matcher stored = STORED_LIMIT.matcher(Objects.requireNonNullElse(cp.rememberedLimit(connectorId), ""));
+        if (!stored.matches()) {
+            return;
+        }
+        double limit = Double.parseDouble(stored.group(2));
+        if (LIMIT_IN_WATTS.equals(stored.group(1))) {
+            powerLimitWatts = limit;
+        } else {
+            currentLimitAmps = limit;
+        }
+        if (!phasesKnown) {
+            // The same number of amps or watts means another limit on another number of phases.
+            numberPhasesRequested = Integer.parseInt(stored.group(3));
+        }
+        limitChanged();
     }
 
     private void applyCommandedLimit(int outlet) {
@@ -920,7 +1004,8 @@ public class OcppConnectorHandler extends BaseThingHandler {
      * that ended stopped leaves the charger holding a stop, openHAB restarts knowing nothing about it, and
      * every charge after that is suspended with nothing on screen to explain it — a rule that only writes on
      * change never lifts it. Whether what was left behind was a stop is kept in a Thing property, so the next
-     * run can tell a stop from a cap: a stop is dropped, a cap is left exactly where it is.
+     * run can tell a stop from a cap: a stop is dropped and the limit it covered set again,
+     * and a cap is left exactly where it is.
      */
     private void dropRememberedStop(long run) {
         if (!isReadyToSend() || smartChargingUnsupported()) {
@@ -954,12 +1039,19 @@ public class OcppConnectorHandler extends BaseThingHandler {
                     if (released && releasing != null) {
                         releasing.defaultProfileWritten(target, getThing().getUID(), false);
                     }
+                    boolean limitRecalled = false;
                     synchronized (published) {
                         if (outlet != outletGeneration) {
                             return;
                         }
+                        if (released && disposed) {
+                            // Being edited: the next run releases once more, and can then set the limit again.
+                            rememberedStopUnchecked = true;
+                            return;
+                        }
                         if (released && !sendsCap() && !overwritesRememberedStop()) {
                             storedDefault = null;
+                            limitRecalled = recallNonZeroLimit();
                             // Items restored from persistence may still say paused; a rule that only writes on
                             // change would then never send the pause it still wants.
                             publish(lifecycle, CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
@@ -975,7 +1067,34 @@ public class OcppConnectorHandler extends BaseThingHandler {
                             rememberPersistedStop(outletKey(), false);
                         }
                     }
+                    if (limitRecalled) {
+                        applyCommandedLimit(outlet);
+                    }
                 });
+    }
+
+    /** Released only after the clear: a charger that refuses the limit must not be left with the stop. */
+    private boolean recallNonZeroLimit() {
+        synchronized (lock) {
+            if (hasOwnLimit()) {
+                return false;
+            }
+            recallLimit();
+            if (isStop()) {
+                currentLimitAmps = Double.NaN;
+                powerLimitWatts = Double.NaN;
+            }
+            limitChanged();
+            return hasOwnLimit();
+        }
+    }
+
+    /** Whether the limit asked for goes out as 0 after rounding. */
+    private boolean isStop() {
+        int conversionPhases = numberPhasesRequested > 0 ? numberPhasesRequested : phases;
+        double amps = Double.isNaN(powerLimitWatts) ? currentLimitAmps
+                : Math.floor(powerLimitWatts / (nominalVoltage * conversionPhases) * 10) / 10;
+        return ChargingProfileBuilder.wireLimit(amps) == 0;
     }
 
     /** Takes no lock, as it is also asked while the queue is held. */
@@ -1576,8 +1695,10 @@ public class OcppConnectorHandler extends BaseThingHandler {
         currentLimitAmps = last != null ? last.limitAmps() : Double.NaN;
         powerLimitWatts = last != null && last.powerSourced() ? last.limitWatts() : Double.NaN;
         if (last != null) {
+            rememberLimit();
             publishAcceptedLimit(last);
         } else {
+            limitKnown = false;
             publish(claim.lifecycle(), CHANNEL_CHARGE_LIMIT, UnDefType.UNDEF);
             publish(claim.lifecycle(), CHANNEL_POWER_LIMIT, UnDefType.UNDEF);
             publish(claim.lifecycle(), CHANNEL_PAUSE, OnOffType.OFF);
@@ -2407,9 +2528,12 @@ public class OcppConnectorHandler extends BaseThingHandler {
 
     /** With a start limit set, every charge begins at it with pause off, whatever the last one ended on. */
     private void restartAtStartLimit() {
-        paused = false;
-        currentLimitAmps = startLimit;
-        powerLimitWatts = Double.NaN;
+        synchronized (lock) {
+            paused = false;
+            currentLimitAmps = startLimit;
+            powerLimitWatts = Double.NaN;
+            limitChanged();
+        }
     }
 
     /** Called under the cache lock for a current run. */

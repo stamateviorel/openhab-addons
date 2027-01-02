@@ -914,4 +914,22 @@ class OcppServerBridgeHandlerTest {
         assertTrue(handler.isTagAuthorized("B"));
         assertFalse(handler.isTagAuthorized("C"));
     }
+
+    @Test
+    void theLimitOfAConnectorSurvivesARestart() {
+        handler.initialize();
+        handler.rememberLimit("charx", 1, "A10.0;0");
+        handler.rememberLimit("charx", 2, "A16.0;0");
+        handler.rememberLimit("charx", 2, null);
+        assertEquals("A10.0;0", handler.rememberedLimit("charx", 1));
+        handler.dispose();
+
+        TestableBridgeHandler afterRestart = new TestableBridgeHandler(thing, storageService, transport);
+        afterRestart.setCallback(callback);
+        afterRestart.initialize();
+
+        assertEquals("A10.0;0", afterRestart.rememberedLimit("charx", 1));
+        assertNull(afterRestart.rememberedLimit("charx", 2));
+        assertNull(afterRestart.rememberedLimit("wallbox", 1));
+    }
 }

@@ -13,6 +13,7 @@
 package org.openhab.binding.ocpp.internal.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -996,5 +997,372 @@ class OcppConnectorReadinessTest {
 
         verify(callback).stateUpdated(eq(new ChannelUID(CONN_UID, CHANNEL_LAST_SESSION_ENERGY)),
                 eq(new QuantityType<>(1500, Units.WATT_HOUR)));
+    }
+
+    private final java.util.Map<Integer, String> storedLimits = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The limits outlive the handler, as the server's storage does. */
+    private void storeLimits() {
+        org.mockito.Mockito.doAnswer(invocation -> {
+            String limit = invocation.getArgument(1);
+            return limit == null ? storedLimits.remove(invocation.getArgument(0))
+                    : storedLimits.put(invocation.getArgument(0), limit);
+        }).when(parent).rememberLimit(anyInt(), any());
+        when(parent.rememberedLimit(anyInt())).thenAnswer(call -> storedLimits.get(call.getArgument(0)));
+    }
+
+    private void restart() {
+        Thing thing = handler.getThing();
+        handler.dispose();
+        handler = new OcppConnectorHandler(thing);
+        handler.setCallback(callback);
+        handler.initialize();
+        handler.onChargePointReady();
+    }
+
+    private void pauseAndResume() {
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.ON);
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+    }
+
+    private static List<Double> limitsIn(List<Request> sent) {
+        return sent.stream().filter(OcppConnectorReadinessTest::isSetChargingProfile)
+                .map(r -> ((SetChargingProfileRequest) r).getCsChargingProfiles().getChargingSchedule()
+                        .getChargingSchedulePeriod()[0].getLimit())
+                .toList();
+    }
+
+    @Test
+    void aResumeAfterARestartGoesBackToTheLimitOfTheRunBefore() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        pauseAndResume();
+
+        assertEquals(List.of(0.0, 10.0), limitsIn(sent));
+        assertEquals(0, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void aPauseAfterARestartKeepsShowingTheLimit() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        restart();
+
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.ON);
+
+        verify(callback, never()).stateUpdated(channel(CHANNEL_CHARGE_LIMIT), UnDefType.UNDEF);
+    }
+
+    @Test
+    void aPowerLimitComesBackAfterARestartToo() {
+        storeLimits();
+        ready.set(true);
+        when(parent.getCapabilities()).thenReturn(capsWithRateUnit("Power"));
+        handler.handleCommand(channel(CHANNEL_POWER_LIMIT), new QuantityType<>(7000, Units.WATT));
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        pauseAndResume();
+
+        assertEquals(List.of(0.0, 7000.0), limitsIn(sent));
+    }
+
+    @Test
+    void aClearedLimitDoesNotComeBack() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        handler.handleCommand(channel(CHANNEL_CLEAR_LIMIT), OnOffType.ON);
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        pauseAndResume();
+
+        assertEquals(List.of(0.0), limitsIn(sent));
+        assertEquals(1, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void aRestartAloneSendsNoLimit() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        List<Request> sent = captureAcceptedSends();
+
+        restart();
+
+        assertEquals(List.of(), limitsIn(sent));
+    }
+
+    private void limitThenRestart(int amps) {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(amps, Units.AMPERE));
+        restart();
+    }
+
+    @Test
+    void aLimitSetDuringAPauseIsTheOneThatComesBack() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(16, Units.AMPERE));
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.ON);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(6, Units.AMPERE));
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+
+        assertEquals(List.of(6.0), limitsIn(sent));
+    }
+
+    @Test
+    void aLimitOfZeroStaysAStopAfterARestart() {
+        limitThenRestart(0);
+        List<Request> sent = captureAcceptedSends();
+
+        pauseAndResume();
+
+        assertEquals(List.of(0.0, 0.0), limitsIn(sent));
+        assertEquals(0, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void thePhaseCountComesBackWithTheLimit() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_NUMBER_PHASES), new org.openhab.core.library.types.DecimalType(1));
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(16, Units.AMPERE));
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+
+        assertEquals(List.of(16.0), limitsIn(sent));
+        assertEquals(1, firstSchedule(sent).getChargingSchedulePeriod()[0].getNumberPhases());
+    }
+
+    @Test
+    void aPauseBeforeTheChargerIsReadyKeepsTheStartLimit() {
+        when(handler.getThing().getConfiguration())
+                .thenReturn(new Configuration(Map.of("connectorId", 1, "startLimit", 6)));
+        limitThenRestart(16);
+        ready.set(false);
+        storedLimits.put(1, "A16.0;0");
+        restart();
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+        List<Request> sent = captureAcceptedSends();
+
+        ready.set(true);
+        handler.onChargePointReady();
+
+        assertEquals(List.of(6.0), limitsIn(sent));
+    }
+
+    @Test
+    void aLimitClearedWhileThePauseIsOnItsWayStaysCleared() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> pauseAnswer = new CompletableFuture<>();
+        when(parent.send(any())).thenReturn(pauseAnswer);
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.ON);
+        handler.handleCommand(channel(CHANNEL_CLEAR_LIMIT), OnOffType.ON);
+        pauseAnswer.complete(new SetChargingProfileConfirmation(ChargingProfileStatus.Accepted));
+        List<Request> sent = captureAcceptedSends();
+
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+
+        assertEquals(List.of(), limitsIn(sent));
+        assertEquals(1, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void aStopLeftByTheRunBeforeIsReplacedByTheLimitItCovered() {
+        when(handler.getThing().getProperties()).thenReturn(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        storeLimits();
+        storedLimits.put(1, "A10.0;0");
+        ready.set(true);
+        List<Request> sent = captureAcceptedSends();
+
+        restart();
+
+        assertEquals(List.of(10.0), limitsIn(sent));
+        // Released first, so a charger that refuses the limit is not left stopped.
+        assertTrue(sent.indexOf(
+                sent.stream().filter(ClearChargingProfileRequest.class::isInstance).findFirst().orElseThrow()) < sent
+                        .indexOf(sent.stream().filter(OcppConnectorReadinessTest::isSetChargingProfile).findFirst()
+                                .orElseThrow()));
+    }
+
+    @Test
+    void aStopLeftByTheRunBeforeIsReleasedWhenItWasTheLimit() {
+        when(handler.getThing().getProperties()).thenReturn(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        storeLimits();
+        storedLimits.put(1, "A0.0;0");
+        ready.set(true);
+        List<Request> sent = captureAcceptedSends();
+
+        restart();
+
+        assertEquals(List.of(), limitsIn(sent));
+        assertEquals(1, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void aStopLeftByTheRunBeforeIsReleasedWhenTheChargerRefusesTheLimitItCovered() {
+        Map<String, String> properties = new java.util.HashMap<>(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        when(handler.getThing().getProperties()).thenReturn(properties);
+        when(handler.getThing().setProperty(any(), any()))
+                .thenAnswer(call -> call.getArgument(1) == null ? properties.remove(call.getArgument(0))
+                        : properties.put(call.getArgument(0), call.getArgument(1)));
+        storeLimits();
+        storedLimits.put(1, "A10.0;0");
+        ready.set(true);
+        refuseProfilesWith(ChargingProfileStatus.Rejected);
+
+        restart();
+
+        verify(parent, times(1)).send(argThat(OcppConnectorReadinessTest::isSetChargingProfile));
+        verify(parent, times(1)).send(argThat(ClearChargingProfileRequest.class::isInstance));
+    }
+
+    @Test
+    void aStopIsReleasedDuringAChargeWhateverTheChargerSaysToTheLimit() {
+        when(handler.getThing().getProperties()).thenReturn(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        storeLimits();
+        storedLimits.put(1, "A10.0;0");
+        when(parent.recoverTransactionId(1)).thenReturn(7);
+        ready.set(true);
+        when(parent.send(argThat(OcppConnectorReadinessTest::isSetChargingProfile))).thenReturn(
+                CompletableFuture.failedFuture(new eu.chargetime.ocpp.CallErrorException("InternalError", "", null)));
+
+        restart();
+
+        verify(parent, org.mockito.Mockito.atLeastOnce()).send(argThat(ClearChargingProfileRequest.class::isInstance));
+    }
+
+    @Test
+    void aRefusedZeroLeavesTheCapOfTheRunBeforeToGoBackTo() {
+        when(handler.getThing().getConfiguration())
+                .thenReturn(new Configuration(Map.of("connectorId", 1, "profilePurpose", "ChargePointMaxProfile")));
+        storeLimits();
+        storedLimits.put(1, "A10.0;0");
+        ready.set(true);
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(0, Units.AMPERE));
+        handler.handleCommand(channel(CHANNEL_PAUSE), OnOffType.OFF);
+
+        assertEquals(List.of(10.0), limitsIn(sent));
+        assertEquals(0, sent.stream().filter(ClearChargingProfileRequest.class::isInstance).count());
+    }
+
+    @Test
+    void aTinyLimitIsReadBackAndStaysAStop() {
+        storeLimits();
+        storedLimits.put(1, "A1.0E-4;0");
+        ready.set(true);
+        restart();
+        List<Request> sent = captureAcceptedSends();
+
+        pauseAndResume();
+
+        assertEquals(List.of(0.0, 0.0), limitsIn(sent));
+    }
+
+    @Test
+    void aRecalledLimitIsKeptWithThePhaseCountOfThisRun() {
+        storeLimits();
+        storedLimits.put(1, "A16.0;3");
+        ready.set(true);
+        restart();
+
+        handler.handleCommand(channel(CHANNEL_NUMBER_PHASES), new org.openhab.core.library.types.DecimalType(1));
+        pauseAndResume();
+
+        assertEquals("A16.0;1", storedLimits.get(1));
+    }
+
+    @Test
+    void theLimitMovesAlongToAnotherServer() {
+        storeLimits();
+        ready.set(true);
+        handler.handleCommand(channel(CHANNEL_CHARGE_LIMIT), new QuantityType<>(10, Units.AMPERE));
+        // The storage of the other server knows nothing of it yet.
+        storedLimits.clear();
+
+        handler.bridgeStatusChanged(new org.openhab.core.thing.ThingStatusInfo(
+                org.openhab.core.thing.ThingStatus.ONLINE, org.openhab.core.thing.ThingStatusDetail.NONE, null));
+
+        assertEquals("A10.0;0", storedLimits.get(1));
+    }
+
+    /** The Thing remembers a stop of the run before, and its limit; the answer to the release is still to come. */
+    private CompletableFuture<eu.chargetime.ocpp.model.Confirmation> releaseUnanswered() {
+        Map<String, String> properties = new java.util.HashMap<>(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        when(handler.getThing().getProperties()).thenReturn(properties);
+        when(handler.getThing().setProperty(any(), any()))
+                .thenAnswer(call -> call.getArgument(1) == null ? properties.remove(call.getArgument(0))
+                        : properties.put(call.getArgument(0), call.getArgument(1)));
+        storeLimits();
+        storedLimits.put(1, "A10.0;0");
+        ready.set(true);
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = new CompletableFuture<>();
+        when(parent.send(argThat(ClearChargingProfileRequest.class::isInstance))).thenReturn(answer);
+        restart();
+        return answer;
+    }
+
+    private static eu.chargetime.ocpp.model.Confirmation cleared() {
+        return new eu.chargetime.ocpp.model.smartcharging.ClearChargingProfileConfirmation(
+                eu.chargetime.ocpp.model.smartcharging.ClearChargingProfileStatus.Accepted);
+    }
+
+    @Test
+    void aReleaseAnsweredWhileTheThingIsEditedStillBringsTheLimitBack() {
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = releaseUnanswered();
+        handler.dispose();
+        answer.complete(cleared());
+        List<Request> sent = captureAcceptedSends();
+
+        handler.initialize();
+        handler.onChargePointReady();
+
+        assertEquals(List.of(10.0), limitsIn(sent));
+        assertEquals("A10.0;0", storedLimits.get(1));
+    }
+
+    @Test
+    void aReleaseAnsweredAfterTheThingWasEditedStillBringsTheLimitBack() {
+        CompletableFuture<eu.chargetime.ocpp.model.Confirmation> answer = releaseUnanswered();
+        handler.thingUpdated(handler.getThing());
+        List<Request> sent = captureAcceptedSends();
+
+        answer.complete(cleared());
+
+        assertEquals(List.of(10.0), limitsIn(sent));
+    }
+
+    @Test
+    void aPowerLimitThatGoesOutAsZeroOnTheConfiguredPhasesIsReleased() {
+        when(handler.getThing().getConfiguration())
+                .thenReturn(new Configuration(Map.of("connectorId", 1, "phases", 3)));
+        when(handler.getThing().getProperties()).thenReturn(Map.of(PROPERTY_PERSISTED_STOP, "true"));
+        when(parent.getCapabilities()).thenReturn(capsWithRateUnit("Current"));
+        storeLimits();
+        storedLimits.put(1, "W50.0;0");
+        ready.set(true);
+        List<Request> sent = captureAcceptedSends();
+
+        restart();
+
+        assertEquals(List.of(), limitsIn(sent));
     }
 }

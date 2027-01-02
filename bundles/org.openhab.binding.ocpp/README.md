@@ -288,6 +288,8 @@ It only takes effect on a charger that supports phase switching (its `ConnectorS
 On OCPP 1.6 with `profilePurpose` set to `ChargePointMaxProfile` a pause is not sent at all, since 0 is no stop in that mode (see the `connector` configuration); use `charging`.
 A pause is a 0 A limit, so a resume must lift the cap rather than send another 0 A, which a charger reads as "stay suspended".
 A `charge-limit` set during a pause is kept and sent when the pause ends.
+The last limit is remembered over a restart of openHAB, so a resume goes back to it then too.
+A pause still held by the charger as its default after a restart is replaced by that limit.
 `availability` takes the connector Operative or Inoperative, `unlock` releases the cable lock, and the `chargepoint`-level `reset` performs a soft reset of the whole charger.
 
 ## Users and Usage

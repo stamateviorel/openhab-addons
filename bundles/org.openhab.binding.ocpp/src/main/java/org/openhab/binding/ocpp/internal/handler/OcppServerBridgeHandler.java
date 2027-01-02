@@ -19,10 +19,13 @@ import java.net.InetSocketAddress;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -84,6 +87,8 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     private static final long POWER_SAMPLE_SECONDS = 30;
     private static final String AUTH_LIST_VERSION_PREFIX = "authListVersion:";
     private static final String AUTH_LIST_CONTENT_PREFIX = "authList:";
+    private static final String LIMIT_PREFIX = "limit:";
+    private static final int LIMIT_WRITE_DELAY_SECONDS = 30;
     private static final String AUTH_LIST_INSTALLED_PREFIX = "authListInstalled:";
 
     private final Map<UUID, String> sessionChargePoints = new ConcurrentHashMap<>();
@@ -101,6 +106,9 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
     private final Object lifecycleLock = new Object();
     // Dedicated lock: the base class synchronizes on the handler monitor.
     private final Object authListLock = new Object();
+    private final Object limitLock = new Object();
+    private final Map<String, Optional<String>> unsavedLimits = new HashMap<>();
+    private @Nullable ScheduledFuture<?> limitWriter;
     private volatile boolean disposed;
     private long lifecycleGeneration;
     private volatile @Nullable Future<?> startupTask;
@@ -272,6 +280,7 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
             sampler.cancel(false);
             powerSampler = null;
         }
+        saveLimits();
         powerTallies.clear();
         meterSources.clear();
         missingItemsWarned.clear();
@@ -863,6 +872,60 @@ public class OcppServerBridgeHandler extends BaseBridgeHandler implements OcppSe
         if (store != null) {
             store.put(AUTH_LIST_INSTALLED_PREFIX + chargePointId, Integer.toString(version));
         }
+    }
+
+    /**
+     * Written with a delay: a limit that follows the sun changes every few seconds, and every write is a new file.
+     *
+     * @param limit the limit last asked for on this connector, or null when it has none
+     */
+    public void rememberLimit(String chargePointId, int connectorId, @Nullable String limit) {
+        synchronized (limitLock) {
+            if (bridgeStore == null || Objects.equals(limit, rememberedLimit(chargePointId, connectorId))) {
+                return;
+            }
+            unsavedLimits.put(limitKey(chargePointId, connectorId), Optional.ofNullable(limit));
+            if (limitWriter == null) {
+                limitWriter = scheduler.schedule(this::saveLimits, LIMIT_WRITE_DELAY_SECONDS, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    public @Nullable String rememberedLimit(String chargePointId, int connectorId) {
+        String key = limitKey(chargePointId, connectorId);
+        synchronized (limitLock) {
+            Optional<String> unsaved = unsavedLimits.get(key);
+            if (unsaved != null) {
+                return unsaved.orElse(null);
+            }
+            Storage<String> store = bridgeStore;
+            return store == null ? null : store.get(key);
+        }
+    }
+
+    private void saveLimits() {
+        synchronized (limitLock) {
+            ScheduledFuture<?> writer = limitWriter;
+            if (writer != null) {
+                writer.cancel(false);
+                limitWriter = null;
+            }
+            Storage<String> store = bridgeStore;
+            if (store != null) {
+                unsavedLimits.forEach((key, limit) -> {
+                    if (limit.isPresent()) {
+                        store.put(key, limit.get());
+                    } else if (store.get(key) != null) {
+                        store.remove(key);
+                    }
+                });
+            }
+            unsavedLimits.clear();
+        }
+    }
+
+    private static String limitKey(String chargePointId, int connectorId) {
+        return LIMIT_PREFIX + chargePointId + "#" + connectorId;
     }
 
     public void rememberTransaction(int transactionId, String chargePointId, int connectorId, @Nullable String remoteId,

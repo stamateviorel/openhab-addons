@@ -163,6 +163,18 @@ public class OcppChargePointHandler extends BaseBridgeHandler {
         super(bridge);
     }
 
+    public void rememberLimit(int connectorId, @Nullable String limit) {
+        OcppServerBridgeHandler server = serverHandler();
+        if (server != null) {
+            server.rememberLimit(chargePointId, connectorId, limit);
+        }
+    }
+
+    public @Nullable String rememberedLimit(int connectorId) {
+        OcppServerBridgeHandler server = serverHandler();
+        return server == null ? null : server.rememberedLimit(chargePointId, connectorId);
+    }
+
     public @Nullable ThingUID getServerUID() {
         return getThing().getBridgeUID();
     }
